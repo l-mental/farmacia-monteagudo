@@ -1,0 +1,6 @@
+{
+  "name": "FarmaGestión POS",
+  "description": "Sistema integral de punto de venta, cobros, facturación, ticket térmico, inventario médico con fechas de vencimiento, compras, proveedores, clientes y personal para farmacia.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
