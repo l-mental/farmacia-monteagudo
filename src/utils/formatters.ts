@@ -77,6 +77,93 @@ export function getExpiryStatus(expiryDate: string): {
   };
 }
 
+export interface ExpiryEntry {
+  slot: 1 | 2 | 3;
+  label: string;
+  date: string;
+  batchNumber: string;
+  status: ExpiryStatus;
+  days: number;
+  statusLabel: string;
+}
+
+/**
+ * Devuelve las hasta 3 fechas de vencimiento configuradas en el producto.
+ */
+export function getAllExpiryEntries(med: Medication): ExpiryEntry[] {
+  const raw: Array<{
+    slot: 1 | 2 | 3;
+    label: string;
+    date?: string;
+    batchNumber?: string;
+  }> = [
+    {
+      slot: 1,
+      label: (med.expiryLabel1 || '').trim() || 'Lote 1',
+      date: med.expiryDate,
+      batchNumber: med.batchNumber,
+    },
+    {
+      slot: 2,
+      label: (med.expiryLabel2 || '').trim() || 'Lote 2',
+      date: med.expiryDate2,
+      batchNumber: med.batchNumber2,
+    },
+    {
+      slot: 3,
+      label: (med.expiryLabel3 || '').trim() || 'Lote 3',
+      date: med.expiryDate3,
+      batchNumber: med.batchNumber3,
+    },
+  ];
+
+  const entries: ExpiryEntry[] = [];
+  for (const r of raw) {
+    const cleanDate = (r.date || '').trim();
+    if (!cleanDate) continue;
+    const st = getExpiryStatus(cleanDate);
+    entries.push({
+      slot: r.slot,
+      label: r.label,
+      date: cleanDate,
+      batchNumber: (r.batchNumber || '').trim() || '—',
+      status: st.status,
+      days: st.days,
+      statusLabel: st.label,
+    });
+  }
+  return entries;
+}
+
+/**
+ * Devuelve la fecha de vencimiento más urgente (más próxima o vencida) entre las 3 fechas.
+ */
+export function getMostUrgentExpiry(med: Medication): ExpiryEntry {
+  const entries = getAllExpiryEntries(med);
+  if (entries.length === 0) {
+    const st = getExpiryStatus(med.expiryDate);
+    return {
+      slot: 1,
+      label: 'Lote 1',
+      date: med.expiryDate,
+      batchNumber: med.batchNumber || '—',
+      status: st.status,
+      days: st.days,
+      statusLabel: st.label,
+    };
+  }
+  return entries.reduce((worst, cur) => (cur.days < worst.days ? cur : worst), entries[0]);
+}
+
+/**
+ * Retorna true solo si TODAS las fechas de vencimiento registradas están vencidas.
+ */
+export function isAllExpiriesExpired(med: Medication): boolean {
+  const entries = getAllExpiryEntries(med);
+  if (entries.length === 0) return getExpiryStatus(med.expiryDate).status === 'vencido';
+  return entries.every((e) => e.status === 'vencido');
+}
+
 export type StockStatus = 'agotado' | 'bajo' | 'optimo';
 
 export function getStockStatus(med: Pick<Medication, 'stock' | 'minStock'>): {
@@ -108,6 +195,29 @@ export function formatStockDisplay(med: Medication): string {
     return `${boxes} ${med.boxLabel}${boxes === 1 ? '' : 's'} (${med.stock} u.)`;
   }
   return `${loose} u. sueltas`;
+}
+
+/**
+ * Convierte una cantidad de unidades base a texto equivalente en cajas + unidades sueltas.
+ */
+export function formatBoxEquivalent(
+  units: number,
+  unitsPerBox: number,
+  boxLabel = 'caja',
+  unitLabel = 'unidad'
+): string {
+  const safeUnits = Math.max(0, Math.floor(Number(units) || 0));
+  const safePerBox = Math.max(1, Math.floor(Number(unitsPerBox) || 1));
+  if (safePerBox <= 1) {
+    return `${safeUnits} ${unitLabel}${safeUnits === 1 ? '' : 's'}`;
+  }
+  const boxes = Math.floor(safeUnits / safePerBox);
+  const loose = safeUnits % safePerBox;
+  const bWord = `${boxes} ${boxLabel}${boxes === 1 ? '' : 's'}`;
+  const uWord = `${loose} ${unitLabel}${loose === 1 ? '' : 's'}`;
+  if (boxes > 0 && loose > 0) return `${bWord} + ${uWord}`;
+  if (boxes > 0) return `${bWord} exactas`;
+  return uWord;
 }
 
 /**

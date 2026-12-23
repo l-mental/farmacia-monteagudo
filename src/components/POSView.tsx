@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Search,
   Plus,
@@ -16,32 +16,53 @@ import {
   Printer,
   X,
   Package,
+  Upload,
+  Sparkles,
+  PackagePlus,
 } from 'lucide-react';
 import {
   CartItem,
   Customer,
+  CustomLabRule,
   HeldSale,
+  ItemPresentationMode,
   Medication,
   PaymentMethod,
   PharmacySettings,
   SellUnitType,
   StaffMember,
+  Supplier,
 } from '../types/pharmacy';
 import {
+  addDaysISO,
   formatDate,
   formatMoney,
   formatStockDisplay,
+  generateId,
+  getAllExpiryEntries,
   getCartCommittedBaseUnits,
-  getExpiryStatus,
+  getMostUrgentExpiry,
   getStockStatus,
+  getTodayISO,
+  isAllExpiriesExpired,
 } from '../utils/formatters';
+import {
+  COMMON_CATEGORIES,
+  compressImageToDataUrl,
+  detectLaboratory,
+  getAllLaboratoryOptions,
+} from '../utils/laboratories';
 import { MedicalDetailModal } from './MedicalDetailModal';
+import { ProductThumbnail } from './ProductThumbnail';
 
 interface POSViewProps {
   medications: Medication[];
   customers: Customer[];
+  suppliers: Supplier[];
+  customLabRules: CustomLabRule[];
   heldSales: HeldSale[];
   activeStaff: StaffMember;
+  canEditInventory: boolean;
   settings: PharmacySettings;
   cart: CartItem[];
   setCart: React.Dispatch<React.SetStateAction<CartItem[]>>;
@@ -58,13 +79,17 @@ interface POSViewProps {
     notes: string;
   }) => void;
   onQuickAddCustomer: (customer: Omit<Customer, 'id' | 'totalPurchases' | 'totalSpent'>) => Customer;
+  onQuickSaveMedication: (med: Medication) => void;
 }
 
 export const POSView: React.FC<POSViewProps> = ({
   medications,
   customers,
+  suppliers,
+  customLabRules,
   heldSales,
   activeStaff,
+  canEditInventory,
   settings,
   cart,
   setCart,
@@ -77,6 +102,7 @@ export const POSView: React.FC<POSViewProps> = ({
   onDeleteHeldSale,
   onCompleteSale,
   onQuickAddCustomer,
+  onQuickSaveMedication,
 }) => {
   const [search, setSearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('Todas');
@@ -86,11 +112,51 @@ export const POSView: React.FC<POSViewProps> = ({
   const [saleNotes, setSaleNotes] = useState('');
   const [medicalModalMed, setMedicalModalMed] = useState<Medication | null>(null);
   const [showQuickCustomerModal, setShowQuickCustomerModal] = useState(false);
+  const [showQuickProductModal, setShowQuickProductModal] = useState(false);
+
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const quickPhotoInputRef = useRef<HTMLInputElement | null>(null);
 
   const [newCusName, setNewCusName] = useState('');
   const [newCusDoc, setNewCusDoc] = useState('');
   const [newCusPhone, setNewCusPhone] = useState('');
   const [newCusAllergies, setNewCusAllergies] = useState('');
+
+  // Estado para Alta Rápida de Producto (incluye preset Alimentarios) desde Caja
+  const [qpName, setQpName] = useState('');
+  const [qpCategory, setQpCategory] = useState('Alimentarios / Nutrición');
+  const [qpLab, setQpLab] = useState('');
+  const [qpLabManual, setQpLabManual] = useState(false);
+  const [qpLabReason, setQpLabReason] = useState<string | null>(null);
+  const [qpMode, setQpMode] = useState<ItemPresentationMode>('unidad');
+  const [qpUnitsPerBox, setQpUnitsPerBox] = useState('20');
+  const [qpUnitLabel, setQpUnitLabel] = useState('unidad');
+  const [qpSalePrice, setQpSalePrice] = useState('');
+  const [qpBoxSalePrice, setQpBoxSalePrice] = useState('');
+  const [qpStock, setQpStock] = useState('10');
+  const [qpExpiry1, setQpExpiry1] = useState(addDaysISO(365));
+  const [qpExpiry2, setQpExpiry2] = useState('');
+  const [qpExpiry3, setQpExpiry3] = useState('');
+  const [qpImageUrl, setQpImageUrl] = useState('');
+  const [qpBarcode, setQpBarcode] = useState('');
+  const [qpAddToCart, setQpAddToCart] = useState(true);
+  const [qpPhotoBusy, setQpPhotoBusy] = useState(false);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'F2') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const labOptions = useMemo(
+    () => getAllLaboratoryOptions(medications),
+    [medications]
+  );
 
   const categories = useMemo(() => {
     const cats = Array.from(new Set(medications.map((m) => m.category)));
@@ -150,14 +216,143 @@ export const POSView: React.FC<POSViewProps> = ({
     amountPaidInput !== '' &&
     parsedPaid < totals.total - 0.001;
 
+  const openQuickProductModal = (prefillName = '', preset: 'alimentario' | 'medicamento' = 'alimentario') => {
+    const initialName = prefillName.trim();
+    setQpName(initialName);
+    setQpCategory(preset === 'alimentario' ? 'Alimentarios / Nutrición' : 'Analgésicos');
+    setQpMode(preset === 'alimentario' ? 'unidad' : 'caja_y_unidad');
+    setQpUnitsPerBox('20');
+    setQpUnitLabel(preset === 'alimentario' ? 'unidad' : 'tableta');
+    setQpSalePrice('');
+    setQpBoxSalePrice('');
+    setQpStock('10');
+    setQpExpiry1(addDaysISO(365));
+    setQpExpiry2('');
+    setQpExpiry3('');
+    setQpImageUrl('');
+    setQpBarcode('');
+    setQpLabManual(false);
+    setQpAddToCart(true);
+
+    if (initialName) {
+      const det = detectLaboratory({
+        name: initialName,
+        genericName: '',
+        barcode: '',
+        existingMeds: medications,
+        customRules: customLabRules,
+      });
+      setQpLab(det?.laboratory || '');
+      setQpLabReason(det?.reason || null);
+    } else {
+      setQpLab('');
+      setQpLabReason(null);
+    }
+    setShowQuickProductModal(true);
+  };
+
+  const handleQuickProductFieldAutoLab = (nextName: string, nextBarcode: string) => {
+    if (qpLabManual) return;
+    const det = detectLaboratory({
+      name: nextName,
+      genericName: '',
+      barcode: nextBarcode,
+      existingMeds: medications,
+      customRules: customLabRules,
+    });
+    if (det) {
+      setQpLab(det.laboratory);
+      setQpLabReason(det.reason);
+    }
+  };
+
+  const handleQuickProductPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setQpPhotoBusy(true);
+    try {
+      const dataUrl = await compressImageToDataUrl(file, 360, 0.78);
+      setQpImageUrl(dataUrl);
+    } finally {
+      setQpPhotoBusy(false);
+    }
+  };
+
+  const handleSaveQuickProduct = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!qpName.trim()) return;
+    const saleUnit = Math.max(0, Number(qpSalePrice) || 0);
+    if (saleUnit <= 0 && qpMode === 'unidad') return;
+
+    const isBox = qpMode === 'caja_y_unidad';
+    const perBox = isBox ? Math.max(2, Number(qpUnitsPerBox) || 2) : 1;
+    const boxSale = isBox
+      ? Math.max(0, Number(qpBoxSalePrice) || saleUnit * perBox)
+      : saleUnit;
+    const effectiveUnitSale = saleUnit > 0 ? saleUnit : Number((boxSale / perBox).toFixed(2));
+    const initialStock = Math.max(1, Math.floor(Number(qpStock) || 1));
+    const finalLab = qpLab.trim() || 'Genérico / Sin especificar';
+    const newMed: Medication = {
+      id: generateId('med'),
+      code: `${qpCategory.startsWith('Alim') ? 'ALI' : 'MED'}-${String(Math.floor(100 + Math.random() * 900))}`,
+      barcode:
+        qpBarcode.trim() ||
+        `777${String(Math.floor(1000000000 + Math.random() * 8999999999))}`,
+      name: qpName.trim(),
+      genericName: qpCategory,
+      concentration: '',
+      dosageForm: isBox ? `Caja x ${perBox} ${qpUnitLabel}(s)` : qpUnitLabel,
+      category: qpCategory.trim() || 'Alimentarios / Nutrición',
+      laboratory: finalLab,
+      requiresPrescription: false,
+      controlled: false,
+      presentationMode: qpMode,
+      unitsPerBox: perBox,
+      unitLabel: qpUnitLabel.trim() || 'unidad',
+      boxLabel: 'caja',
+      indications: '',
+      usualDosage: '',
+      contraindications: '',
+      interactions: '',
+      storageCondition: 'Conservar en lugar fresco y seco.',
+      batchNumber: `LOT-${new Date().getFullYear().toString().slice(-2)}R01`,
+      expiryLabel1: 'Lote 1',
+      expiryDate: qpExpiry1 || addDaysISO(365),
+      expiryLabel2: 'Lote 2',
+      expiryDate2: qpExpiry2 || '',
+      batchNumber2: '',
+      expiryLabel3: 'Lote 3',
+      expiryDate3: qpExpiry3 || '',
+      batchNumber3: '',
+      manufactureDate: getTodayISO(),
+      lastRestockDate: getTodayISO(),
+      stock: initialStock,
+      minStock: Math.max(2, Math.floor(initialStock / 3)),
+      costPrice: Number((effectiveUnitSale * 0.7).toFixed(2)),
+      salePrice: effectiveUnitSale,
+      boxCostPrice: Number((boxSale * 0.7).toFixed(2)),
+      boxSalePrice: boxSale,
+      taxExempt: false,
+      location: 'Mostrador / Caja',
+      supplierId: '',
+      imageUrl: qpImageUrl,
+    };
+
+    onQuickSaveMedication(newMed);
+    if (qpAddToCart) {
+      addToCart(newMed, 'unit');
+    }
+    setShowQuickProductModal(false);
+    setSearch('');
+  };
+
   /**
    * Validación estricta de stock compartido entre Cajas y Unidades:
-   * Si un medicamento tiene 2 cajas (40 unidades) y ya se agregaron 2 cajas al carrito,
-   * remainingUnits = 0 -> impide agregar ni cajas ni unidades sueltas.
+   * Bloquea la venta solo si TODAS las fechas de vencimiento configuradas están vencidas.
    */
   const addToCart = (med: Medication, sellBy: SellUnitType) => {
-    const exp = getExpiryStatus(med.expiryDate);
-    if (med.stock <= 0 || exp.status === 'vencido') return;
+    if (med.stock <= 0 || isAllExpiriesExpired(med)) return;
 
     const isBox = sellBy === 'box' && med.presentationMode === 'caja_y_unidad' && med.unitsPerBox > 1;
     const unitsNeeded = isBox ? med.unitsPerBox : 1;
@@ -204,6 +399,28 @@ export const POSView: React.FC<POSViewProps> = ({
           expiryDate: med.expiryDate,
         },
       ];
+    });
+  };
+
+  const setExactQty = (medId: string, sellBy: SellUnitType, rawValue: string) => {
+    const med = medications.find((m) => m.id === medId);
+    if (!med) return;
+    const desired = Math.floor(Number(rawValue));
+    if (!Number.isFinite(desired) || desired <= 0) return;
+
+    setCart((prev) => {
+      const target = prev.find((i) => i.medicationId === medId && i.sellBy === sellBy);
+      if (!target) return prev;
+      const otherCommitted = prev
+        .filter((i) => i.medicationId === medId && i.sellBy !== sellBy)
+        .reduce((acc, i) => acc + i.quantity * i.unitsPerPack, 0);
+      const maxQty = Math.floor(Math.max(0, med.stock - otherCommitted) / target.unitsPerPack);
+      const clamped = Math.max(1, Math.min(desired, maxQty));
+      return prev.map((item) =>
+        item.medicationId === medId && item.sellBy === sellBy
+          ? { ...item, quantity: clamped }
+          : item
+      );
     });
   };
 
@@ -359,24 +576,39 @@ export const POSView: React.FC<POSViewProps> = ({
           } lg:flex min-h-0 flex-col rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 lg:col-span-7 xl:col-span-8`}
         >
           <div className="border-b border-slate-200 dark:border-slate-800 p-4 space-y-3">
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-              <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                onKeyDown={handleSearchKeyDown}
-                placeholder="Buscar por nombre, principio activo, código o código de barras..."
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 py-2.5 pl-10 pr-10 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-teal-600 focus:bg-white dark:focus:bg-slate-900 focus:outline-none"
-              />
-              {search && (
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative flex-1 min-w-[200px]">
+                <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  onKeyDown={handleSearchKeyDown}
+                  placeholder="Buscar producto, código o escanear barras (F2)..."
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 py-2.5 pl-10 pr-10 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-teal-600 focus:bg-white dark:focus:bg-slate-900 focus:outline-none"
+                />
+                {search && (
+                  <button
+                    type="button"
+                    onClick={() => setSearch('')}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                    aria-label="Limpiar búsqueda"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                )}
+              </div>
+
+              {canEditInventory && (
                 <button
                   type="button"
-                  onClick={() => setSearch('')}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-                  aria-label="Limpiar búsqueda"
+                  onClick={() => openQuickProductModal(search, 'alimentario')}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3.5 py-2.5 text-xs font-semibold text-white hover:bg-teal-800 whitespace-nowrap shrink-0"
+                  title="Registrar rápido un producto alimentario o medicamento sin salir de Caja"
                 >
-                  <X className="h-4 w-4" />
+                  <PackagePlus className="h-4 w-4" />
+                  + Producto Rápido
                 </button>
               )}
             </div>
@@ -401,22 +633,34 @@ export const POSView: React.FC<POSViewProps> = ({
 
           <div className="flex-1 overflow-y-auto p-4">
             {filteredMeds.length === 0 ? (
-              <div className="flex h-60 flex-col items-center justify-center text-center">
+              <div className="flex h-60 flex-col items-center justify-center text-center space-y-2.5">
                 <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
-                  No se encontraron medicamentos con "{search}"
+                  No se encontraron productos con "{search}"
                 </p>
-                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                  Intenta buscar por principio activo o cambia la categoría.
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Intenta buscar por principio activo, código o regístralo al instante.
                 </p>
+                {canEditInventory && (
+                  <button
+                    type="button"
+                    onClick={() => openQuickProductModal(search, 'alimentario')}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800"
+                  >
+                    <Plus className="h-4 w-4" />
+                    Crear "{search || 'producto nuevo'}" ahora
+                  </button>
+                )}
               </div>
             ) : (
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
                 {filteredMeds.map((med) => {
                   const stockInfo = getStockStatus(med);
-                  const expiryInfo = getExpiryStatus(med.expiryDate);
+                  const allExps = getAllExpiryEntries(med);
+                  const expiryInfo = getMostUrgentExpiry(med);
+                  const allExpired = isAllExpiriesExpired(med);
                   const committedUnits = getCartCommittedBaseUnits(cart, med.id);
                   const remainingUnits = Math.max(0, med.stock - committedUnits);
-                  const blocked = med.stock <= 0 || expiryInfo.status === 'vencido';
+                  const blocked = med.stock <= 0 || allExpired;
                   const isBoxAndUnit =
                     med.presentationMode === 'caja_y_unidad' && med.unitsPerBox > 1;
                   const canAddBox = !blocked && remainingUnits >= med.unitsPerBox;
@@ -434,34 +678,44 @@ export const POSView: React.FC<POSViewProps> = ({
                       }`}
                     >
                       <div>
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-                              <span className="font-mono font-medium text-slate-600 dark:text-slate-300">
-                                {med.code}
-                              </span>
-                              <span aria-hidden="true">·</span>
-                              <span className="truncate">
-                                {isBoxAndUnit ? `Caja x${med.unitsPerBox} / Unidad` : `Solo ${med.unitLabel}`}
-                              </span>
+                        <div className="flex items-start gap-2.5">
+                          <ProductThumbnail
+                            src={med.imageUrl}
+                            alt={med.name}
+                            size="md"
+                            isBox={isBoxAndUnit}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-start justify-between gap-1.5">
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400">
+                                  <span className="font-mono font-medium text-slate-600 dark:text-slate-300">
+                                    {med.code}
+                                  </span>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="truncate font-medium text-teal-700 dark:text-teal-400">
+                                    {isBoxAndUnit ? `Caja x${med.unitsPerBox}` : med.unitLabel}
+                                  </span>
+                                </div>
+                                <h3 className="mt-0.5 text-sm font-semibold leading-snug text-slate-900 dark:text-slate-100 line-clamp-2">
+                                  {med.name}
+                                </h3>
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() => setMedicalModalMed(med)}
+                                className="rounded-lg border border-slate-200 dark:border-slate-700 p-1.5 text-slate-500 dark:text-slate-400 transition-colors hover:border-teal-600 hover:bg-teal-50 dark:hover:bg-teal-950/50 hover:text-teal-700 dark:hover:text-teal-400 shrink-0"
+                                title="Ver apartado médico, dosis y fechas"
+                                aria-label={`Ver ficha médica de ${med.name}`}
+                              >
+                                <Stethoscope className="h-4 w-4" />
+                              </button>
                             </div>
-                            <h3 className="mt-0.5 text-sm font-semibold leading-snug text-slate-900 dark:text-slate-100 line-clamp-2">
-                              {med.name}
-                            </h3>
                             <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 truncate">
-                              {med.genericName}
+                              {med.genericName} · {med.laboratory}
                             </p>
                           </div>
-
-                          <button
-                            type="button"
-                            onClick={() => setMedicalModalMed(med)}
-                            className="rounded-lg border border-slate-200 dark:border-slate-700 p-1.5 text-slate-500 dark:text-slate-400 transition-colors hover:border-teal-600 hover:bg-teal-50 dark:hover:bg-teal-950/50 hover:text-teal-700 dark:hover:text-teal-400 shrink-0"
-                            title="Ver apartado médico, dosis y fechas"
-                            aria-label={`Ver ficha médica de ${med.name}`}
-                          >
-                            <Stethoscope className="h-4 w-4" />
-                          </button>
                         </div>
 
                         <div className="mt-2.5 space-y-0.5 text-[11px]">
@@ -486,12 +740,14 @@ export const POSView: React.FC<POSViewProps> = ({
                               className={`tabular-nums ${
                                 expiryInfo.status === 'vencido'
                                   ? 'font-semibold text-red-700 dark:text-red-400'
-                                  : expiryInfo.status === 'critico'
+                                  : expiryInfo.status === 'critico' ||
+                                    expiryInfo.status === 'proximo'
                                   ? 'font-medium text-amber-700 dark:text-amber-400'
                                   : ''
                               }`}
                             >
-                              Vence: {formatDate(med.expiryDate)}
+                              Vence: {formatDate(expiryInfo.date)}
+                              {allExps.length > 1 ? ` (+${allExps.length - 1} lote${allExps.length > 2 ? 's' : ''})` : ''}
                             </span>
                             {(med.requiresPrescription || med.controlled) && (
                               <>
@@ -507,9 +763,9 @@ export const POSView: React.FC<POSViewProps> = ({
 
                       {/* Botones de venta rápida por Caja y/o Unidad */}
                       <div className="mt-3 border-t border-slate-100 dark:border-slate-800 pt-2.5">
-                        {expiryInfo.status === 'vencido' ? (
+                        {allExpired ? (
                           <div className="rounded-lg bg-red-100 dark:bg-red-950/60 py-1.5 text-center text-xs font-semibold text-red-700 dark:text-red-300">
-                            Producto vencido · Bloqueado
+                            Lotes vencidos · Bloqueado
                           </div>
                         ) : med.stock <= 0 ? (
                           <div className="rounded-lg bg-slate-100 dark:bg-slate-800 py-1.5 text-center text-xs font-semibold text-slate-500 dark:text-slate-400">
@@ -525,7 +781,7 @@ export const POSView: React.FC<POSViewProps> = ({
                             >
                               <span className="inline-flex items-center gap-1 text-[11px] font-semibold">
                                 <Package className="h-3 w-3" />
-                                + Caja
+                                + Caja x{med.unitsPerBox}
                               </span>
                               <span className="font-mono text-xs font-bold tabular-nums">
                                 {formatMoney(med.boxSalePrice)}
@@ -648,12 +904,24 @@ export const POSView: React.FC<POSViewProps> = ({
                       key={`${item.medicationId}-${item.sellBy}`}
                       className="py-2.5 flex items-start justify-between gap-2"
                     >
-                      <div className="min-w-0 flex-1">
-                        <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
-                          {item.name}
-                        </div>
-                        <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-                          {item.sellLabel} · {formatMoney(item.unitPrice)}
+                      <div className="flex items-start gap-2 min-w-0 flex-1">
+                        <ProductThumbnail
+                          src={med?.imageUrl}
+                          alt={item.name}
+                          size="xs"
+                          isBox={item.sellBy === 'box'}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                            {item.name}
+                          </div>
+                          <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                            {item.sellLabel}
+                            {item.sellBy === 'box' && item.unitsPerPack > 1
+                              ? ` (${item.quantity * item.unitsPerPack} u.)`
+                              : ''}{' '}
+                            · {formatMoney(item.unitPrice)}
+                          </div>
                         </div>
                       </div>
 
@@ -666,9 +934,16 @@ export const POSView: React.FC<POSViewProps> = ({
                         >
                           <Minus className="h-3.5 w-3.5" />
                         </button>
-                        <span className="w-7 text-center font-mono text-sm font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-                          {item.quantity}
-                        </span>
+                        <input
+                          type="number"
+                          min="1"
+                          value={item.quantity}
+                          onChange={(e) =>
+                            setExactQty(item.medicationId, item.sellBy, e.target.value)
+                          }
+                          aria-label={`Cantidad de ${item.name}`}
+                          className="w-11 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 py-0.5 text-center font-mono text-sm font-semibold tabular-nums text-slate-900 dark:text-slate-100 focus:border-teal-600 focus:outline-none"
+                        />
                         <button
                           type="button"
                           disabled={!canIncrement}
@@ -983,6 +1258,322 @@ export const POSView: React.FC<POSViewProps> = ({
                 className="rounded-lg bg-teal-700 px-4 py-2 text-sm font-semibold text-white hover:bg-teal-800"
               >
                 Guardar y Seleccionar
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal Alta Rápida de Producto (Alimentario / Medicamento) desde Caja */}
+      {showQuickProductModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-2 sm:p-4 backdrop-blur-[2px]"
+          role="dialog"
+          aria-modal="true"
+        >
+          <form
+            onSubmit={handleSaveQuickProduct}
+            className="flex max-h-[94dvh] w-full max-w-xl flex-col overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl"
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 px-5 py-3.5">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                  Alta Rápida de Producto en Caja
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Agrega productos alimentarios o medicamentos en segundos y pásalos directo a la venta.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowQuickProductModal(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-4">
+              {/* Presets rápidos */}
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQpCategory('Alimentarios / Nutrición');
+                    setQpMode('unidad');
+                    setQpUnitLabel('unidad');
+                  }}
+                  className={`rounded-lg border px-3 py-2 text-xs font-semibold transition-colors ${
+                    qpCategory === 'Alimentarios / Nutrición'
+                      ? 'border-teal-600 bg-teal-50 dark:bg-teal-950/60 text-teal-900 dark:text-teal-200'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  Alimentario / Nutrición
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQpCategory('Analgésicos');
+                    setQpMode('caja_y_unidad');
+                    setQpUnitLabel('tableta');
+                  }}
+                  className={`rounded-lg border px-3 py-2 text-xs font-semibold transition-colors ${
+                    qpCategory !== 'Alimentarios / Nutrición'
+                      ? 'border-teal-600 bg-teal-50 dark:bg-teal-950/60 text-teal-900 dark:text-teal-200'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  Medicamento / Caja y u.
+                </button>
+              </div>
+
+              {/* Foto + Nombre */}
+              <div className="flex items-start gap-3">
+                <input
+                  ref={quickPhotoInputRef}
+                  type="file"
+                  accept="image/*"
+                  onChange={handleQuickProductPhoto}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => quickPhotoInputRef.current?.click()}
+                  className="flex flex-col items-center gap-1 shrink-0"
+                  title="Subir foto del producto"
+                >
+                  <ProductThumbnail
+                    src={qpImageUrl}
+                    alt={qpName || 'Foto'}
+                    size="md"
+                    isBox={qpMode === 'caja_y_unidad'}
+                  />
+                  <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-teal-700 dark:text-teal-400">
+                    <Upload className="h-3 w-3" />
+                    {qpPhotoBusy ? '...' : 'Foto'}
+                  </span>
+                </button>
+
+                <div className="flex-1 space-y-2 min-w-0">
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      Nombre del producto *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={qpName}
+                      onChange={(e) => {
+                        setQpName(e.target.value);
+                        handleQuickProductFieldAutoLab(e.target.value, qpBarcode);
+                      }}
+                      placeholder="Ej. Ensure Advance 850g, Leche NAN, Paracetamol..."
+                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm focus:border-teal-600 focus:outline-none"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Categoría
+                      </label>
+                      <input
+                        type="text"
+                        list="qp-categories"
+                        value={qpCategory}
+                        onChange={(e) => setQpCategory(e.target.value)}
+                        className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs focus:border-teal-600 focus:outline-none"
+                      />
+                      <datalist id="qp-categories">
+                        {COMMON_CATEGORIES.map((c) => (
+                          <option key={c} value={c} />
+                        ))}
+                      </datalist>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Laboratorio (Auto)
+                      </label>
+                      <input
+                        type="text"
+                        list="qp-labs"
+                        value={qpLab}
+                        onChange={(e) => {
+                          setQpLabManual(e.target.value.trim().length > 0);
+                          setQpLabReason(null);
+                          setQpLab(e.target.value);
+                        }}
+                        placeholder="Automático..."
+                        className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs focus:border-teal-600 focus:outline-none"
+                      />
+                      <datalist id="qp-labs">
+                        {labOptions.map((l) => (
+                          <option key={l} value={l} />
+                        ))}
+                      </datalist>
+                      {qpLabReason && !qpLabManual && (
+                        <div className="mt-0.5 flex items-center gap-0.5 text-[10px] text-teal-700 dark:text-teal-400">
+                          <Sparkles className="h-2.5 w-2.5" />
+                          <span className="truncate">{qpLabReason}</span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Código, Precio y Stock */}
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Precio venta u. (Bs) *
+                  </label>
+                  <input
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    required
+                    value={qpSalePrice}
+                    onChange={(e) => setQpSalePrice(e.target.value)}
+                    placeholder="0.00"
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm font-mono focus:border-teal-600 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Stock inicial (u.) *
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    required
+                    value={qpStock}
+                    onChange={(e) => setQpStock(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm font-mono focus:border-teal-600 focus:outline-none"
+                  />
+                </div>
+                <div className="col-span-2 sm:col-span-1">
+                  <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Cód. barras (opc.)
+                  </label>
+                  <input
+                    type="text"
+                    value={qpBarcode}
+                    onChange={(e) => {
+                      setQpBarcode(e.target.value);
+                      handleQuickProductFieldAutoLab(qpName, e.target.value);
+                    }}
+                    placeholder="Escanear..."
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm font-mono focus:border-teal-600 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              {qpMode === 'caja_y_unidad' && (
+                <div className="grid grid-cols-3 gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 p-3">
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                      Unid./Caja
+                    </label>
+                    <input
+                      type="number"
+                      min="2"
+                      value={qpUnitsPerBox}
+                      onChange={(e) => setQpUnitsPerBox(e.target.value)}
+                      className="w-full rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                      Etiqueta u.
+                    </label>
+                    <input
+                      type="text"
+                      value={qpUnitLabel}
+                      onChange={(e) => setQpUnitLabel(e.target.value)}
+                      className="w-full rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                      Precio Caja (Bs)
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={qpBoxSalePrice}
+                      onChange={(e) => setQpBoxSalePrice(e.target.value)}
+                      placeholder="Auto"
+                      className="w-full rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs font-mono"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* Hasta 3 Fechas de Vencimiento */}
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                    Vencimiento 1 *
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={qpExpiry1}
+                    onChange={(e) => setQpExpiry1(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    Vencimiento 2 (opc.)
+                  </label>
+                  <input
+                    type="date"
+                    value={qpExpiry2}
+                    onChange={(e) => setQpExpiry2(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    Vencimiento 3 (opc.)
+                  </label>
+                  <input
+                    type="date"
+                    value={qpExpiry3}
+                    onChange={(e) => setQpExpiry3(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-mono"
+                  />
+                </div>
+              </div>
+
+              <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={qpAddToCart}
+                  onChange={(e) => setQpAddToCart(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 text-teal-700"
+                />
+                Agregar 1 unidad al carrito inmediatamente al guardar
+              </label>
+            </div>
+
+            <div className="flex justify-end gap-2 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 px-5 py-3">
+              <button
+                type="button"
+                onClick={() => setShowQuickProductModal(false)}
+                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-4 py-2 text-sm font-semibold text-white hover:bg-teal-800"
+              >
+                <Plus className="h-4 w-4" />
+                {qpAddToCart ? 'Guardar y Vender' : 'Guardar Producto'}
               </button>
             </div>
           </form>

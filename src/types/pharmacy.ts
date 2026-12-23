@@ -75,6 +75,13 @@ export interface Medication {
   interactions: string;
   storageCondition: string;
   batchNumber: string;
+  expiryLabel1?: string;
+  expiryDate2?: string;
+  batchNumber2?: string;
+  expiryLabel2?: string;
+  expiryDate3?: string;
+  batchNumber3?: string;
+  expiryLabel3?: string;
   manufactureDate: string;
   expiryDate: string;
   lastRestockDate: string;
@@ -87,6 +94,14 @@ export interface Medication {
   taxExempt: boolean;
   location: string;
   supplierId?: string;
+  imageUrl?: string;
+}
+
+export interface CustomLabRule {
+  id: string;
+  keyword: string;
+  laboratory: string;
+  matchType: 'nombre' | 'codigo';
 }
 
 export interface CartItem {

@@ -14,9 +14,12 @@ import {
   formatDate,
   formatMoney,
   formatStockDisplay,
-  getExpiryStatus,
+  getAllExpiryEntries,
+  getMostUrgentExpiry,
   getStockStatus,
+  isAllExpiriesExpired,
 } from '../utils/formatters';
+import { ProductThumbnail } from './ProductThumbnail';
 
 interface MedicalDetailModalProps {
   medication: Medication | null;
@@ -33,7 +36,9 @@ export const MedicalDetailModal: React.FC<MedicalDetailModalProps> = ({
 }) => {
   if (!medication) return null;
 
-  const expiry = getExpiryStatus(medication.expiryDate);
+  const allExpiries = getAllExpiryEntries(medication);
+  const expiry = getMostUrgentExpiry(medication);
+  const allExpired = isAllExpiriesExpired(medication);
   const stockInfo = getStockStatus(medication);
   const available = remainingUnits !== undefined ? remainingUnits : medication.stock;
   const isBoxAndUnit =
@@ -48,30 +53,40 @@ export const MedicalDetailModal: React.FC<MedicalDetailModalProps> = ({
     >
       <div className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl">
         {/* Header */}
-        <div className="flex items-start justify-between border-b border-slate-200 dark:border-slate-800 px-6 py-4">
-          <div className="pr-4">
-            <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-              <span className="font-mono font-medium text-slate-700 dark:text-slate-200">
-                {medication.code}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>{medication.category}</span>
-              <span aria-hidden="true">·</span>
-              <span>{medication.laboratory}</span>
+        <div className="flex items-start justify-between gap-3 border-b border-slate-200 dark:border-slate-800 px-6 py-4">
+          <div className="flex items-start gap-3.5 min-w-0 pr-2">
+            <ProductThumbnail
+              src={medication.imageUrl}
+              alt={medication.name}
+              size="lg"
+              isBox={isBoxAndUnit}
+            />
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                <span className="font-mono font-medium text-slate-700 dark:text-slate-200">
+                  {medication.code}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>{medication.category}</span>
+                <span aria-hidden="true">·</span>
+                <span className="font-medium text-teal-700 dark:text-teal-400">
+                  Lab. {medication.laboratory}
+                </span>
+              </div>
+              <h2
+                id="med-detail-title"
+                className="mt-1 text-lg sm:text-xl font-bold text-slate-900 dark:text-slate-100"
+              >
+                {medication.name}
+              </h2>
+              <p className="text-sm text-slate-600 dark:text-slate-300">
+                Principio activo:{' '}
+                <span className="font-medium text-slate-900 dark:text-slate-100">
+                  {medication.genericName}
+                </span>{' '}
+                · {medication.concentration} · {medication.dosageForm}
+              </p>
             </div>
-            <h2
-              id="med-detail-title"
-              className="mt-1 text-xl font-bold text-slate-900 dark:text-slate-100"
-            >
-              {medication.name}
-            </h2>
-            <p className="text-sm text-slate-600 dark:text-slate-300">
-              Principio activo:{' '}
-              <span className="font-medium text-slate-900 dark:text-slate-100">
-                {medication.genericName}
-              </span>{' '}
-              · {medication.concentration} · {medication.dosageForm}
-            </p>
           </div>
           <button
             onClick={onClose}
@@ -121,6 +136,9 @@ export const MedicalDetailModal: React.FC<MedicalDetailModalProps> = ({
                   <div className="mt-0.5 text-xs font-mono tabular-nums text-slate-600 dark:text-slate-300">
                     Unidad: {formatMoney(medication.salePrice)}
                   </div>
+                  <div className="mt-0.5 text-[11px] text-teal-700 dark:text-teal-400 font-medium">
+                    1 caja = {medication.unitsPerBox} {medication.unitLabel}(s)
+                  </div>
                 </>
               ) : (
                 <>
@@ -164,71 +182,68 @@ export const MedicalDetailModal: React.FC<MedicalDetailModalProps> = ({
             </div>
           </div>
 
-          {/* Fechas Importantes */}
-          <div className="border-t border-slate-200 dark:border-slate-800 pt-5">
-            <div className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
-              <Calendar className="h-4 w-4 text-teal-700 dark:text-teal-400" />
-              <span>Fechas Críticas y Trazabilidad de Lote</span>
-            </div>
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
-                <div className="text-xs text-slate-500 dark:text-slate-400">Número de Lote</div>
-                <div className="mt-1 font-mono text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  {medication.batchNumber}
-                </div>
+          {/* Fechas Importantes (hasta 3 fechas de vencimiento) */}
+          <div className="border-t border-slate-200 dark:border-slate-800 pt-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
+              <div className="flex items-center gap-2">
+                <Calendar className="h-4 w-4 text-teal-700 dark:text-teal-400" />
+                <span>Fechas de Vencimiento y Lotes ({allExpiries.length})</span>
               </div>
-              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
-                <div className="text-xs text-slate-500 dark:text-slate-400">
-                  Fecha Fabricación
-                </div>
-                <div className="mt-1 font-mono text-sm font-medium tabular-nums text-slate-800 dark:text-slate-200">
-                  {formatDate(medication.manufactureDate)}
-                </div>
-              </div>
-              <div
-                className={`rounded-lg border p-3 ${
-                  expiry.status === 'vencido'
-                    ? 'border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40'
-                    : expiry.status === 'critico'
-                    ? 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40'
-                    : 'border-slate-200 dark:border-slate-800'
-                }`}
-              >
-                <div className="text-xs text-slate-600 dark:text-slate-300">
-                  Fecha Vencimiento
-                </div>
-                <div
-                  className={`mt-1 font-mono text-sm font-bold tabular-nums ${
-                    expiry.status === 'vencido'
-                      ? 'text-red-700 dark:text-red-400'
-                      : expiry.status === 'critico'
-                      ? 'text-amber-800 dark:text-amber-300'
-                      : 'text-slate-900 dark:text-slate-100'
-                  }`}
-                >
-                  {formatDate(medication.expiryDate)}
-                </div>
-                <div
-                  className={`mt-0.5 text-xs font-medium ${
-                    expiry.status === 'vencido'
-                      ? 'text-red-700 dark:text-red-400'
-                      : expiry.status === 'critico' || expiry.status === 'proximo'
-                      ? 'text-amber-700 dark:text-amber-400'
-                      : 'text-emerald-700 dark:text-emerald-400'
-                  }`}
-                >
-                  {expiry.label}
-                </div>
-              </div>
-              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
-                <div className="text-xs text-slate-500 dark:text-slate-400">
-                  Última Reposición
-                </div>
-                <div className="mt-1 font-mono text-sm font-medium tabular-nums text-slate-800 dark:text-slate-200">
-                  {formatDate(medication.lastRestockDate)}
-                </div>
+              <div className="flex items-center gap-3 text-xs font-normal text-slate-500 dark:text-slate-400 font-mono">
+                <span>Fab: {formatDate(medication.manufactureDate)}</span>
+                <span>Ing: {formatDate(medication.lastRestockDate)}</span>
               </div>
             </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              {allExpiries.map((exp) => (
+                <div
+                  key={exp.slot}
+                  className={`rounded-lg border p-3 ${
+                    exp.status === 'vencido'
+                      ? 'border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40'
+                      : exp.status === 'critico' || exp.status === 'proximo'
+                      ? 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40'
+                      : 'border-slate-200 dark:border-slate-800'
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-slate-700 dark:text-slate-200">
+                      {exp.label}
+                    </span>
+                    <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                      Lote: {exp.batchNumber}
+                    </span>
+                  </div>
+                  <div
+                    className={`mt-1 font-mono text-sm font-bold tabular-nums ${
+                      exp.status === 'vencido'
+                        ? 'text-red-700 dark:text-red-400'
+                        : exp.status === 'critico' || exp.status === 'proximo'
+                        ? 'text-amber-800 dark:text-amber-300'
+                        : 'text-slate-900 dark:text-slate-100'
+                    }`}
+                  >
+                    {formatDate(exp.date)}
+                  </div>
+                  <div
+                    className={`mt-0.5 text-xs font-medium ${
+                      exp.status === 'vencido'
+                        ? 'text-red-700 dark:text-red-400'
+                        : exp.status === 'critico' || exp.status === 'proximo'
+                        ? 'text-amber-700 dark:text-amber-400'
+                        : 'text-emerald-700 dark:text-emerald-400'
+                    }`}
+                  >
+                    {exp.statusLabel}
+                  </div>
+                </div>
+              ))}
+            </div>
+            {expiry.status === 'vencido' && !allExpired && (
+              <p className="text-xs font-medium text-amber-800 dark:text-amber-300">
+                Aviso: uno de los lotes está vencido, pero existen otros lotes vigentes disponibles. Verifica el lote físico antes de entregar.
+              </p>
+            )}
           </div>
 
           {/* Apartado Médico */}
@@ -302,7 +317,7 @@ export const MedicalDetailModal: React.FC<MedicalDetailModalProps> = ({
           {onAddToCart && isBoxAndUnit && (
             <button
               type="button"
-              disabled={available < medication.unitsPerBox || expiry.status === 'vencido'}
+              disabled={available < medication.unitsPerBox || allExpired}
               onClick={() => {
                 onAddToCart(medication, 'box');
                 onClose();
@@ -310,13 +325,13 @@ export const MedicalDetailModal: React.FC<MedicalDetailModalProps> = ({
               className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 dark:bg-slate-700 px-4 py-2 text-sm font-semibold text-white whitespace-nowrap transition-colors hover:bg-teal-700 disabled:cursor-not-allowed disabled:opacity-40"
             >
               <Plus className="h-4 w-4" />
-              Agregar Caja ({formatMoney(medication.boxSalePrice)})
+              Agregar Caja x{medication.unitsPerBox} ({formatMoney(medication.boxSalePrice)})
             </button>
           )}
           {onAddToCart && (
             <button
               type="button"
-              disabled={available < 1 || expiry.status === 'vencido'}
+              disabled={available < 1 || allExpired}
               onClick={() => {
                 onAddToCart(medication, 'unit');
                 onClose();

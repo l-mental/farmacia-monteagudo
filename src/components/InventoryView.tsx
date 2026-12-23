@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Search,
   Plus,
@@ -8,29 +8,51 @@ import {
   PackagePlus,
   X,
   Calendar,
+  Upload,
+  Trash2,
+  Sparkles,
+  Calculator,
+  Package,
+  Image as ImageIcon,
+  Camera,
+  Printer,
+  FlaskConical,
 } from 'lucide-react';
-import { Medication, Supplier } from '../types/pharmacy';
+import { CustomLabRule, Medication, Supplier } from '../types/pharmacy';
 import {
+  formatBoxEquivalent,
   formatDate,
   formatMoney,
   formatStockDisplay,
-  getExpiryStatus,
+  getAllExpiryEntries,
+  getMostUrgentExpiry,
   getStockStatus,
   getTodayISO,
   addDaysISO,
   generateId,
 } from '../utils/formatters';
+import {
+  COMMON_CATEGORIES,
+  compressImageToDataUrl,
+  detectLaboratory,
+  findMatchingSupplierId,
+  getAllLaboratoryOptions,
+} from '../utils/laboratories';
 import { MedicalDetailModal } from './MedicalDetailModal';
+import { ProductThumbnail } from './ProductThumbnail';
 
 interface InventoryViewProps {
   medications: Medication[];
   suppliers: Supplier[];
+  customLabRules: CustomLabRule[];
   canEdit: boolean;
   canPurchase: boolean;
   onSaveMedication: (med: Medication) => void;
+  onSaveLabRule: (rule: CustomLabRule) => void;
+  onDeleteLabRule: (ruleId: string) => void;
   onQuickAdjustStock: (medId: string, delta: number) => void;
   onRestockShortcut: (medId: string) => void;
-  onOpenAlertsReport: () => void;
+  onOpenAlertsReport: (line?: string) => void;
   initialFilter?: InventoryFilter;
 }
 
@@ -57,6 +79,13 @@ const EMPTY_FORM = (): Omit<Medication, 'id'> => ({
   interactions: '',
   storageCondition: 'Conservar en lugar fresco y seco a menos de 25 °C.',
   batchNumber: `LOT-${new Date().getFullYear().toString().slice(-2)}A01`,
+  expiryLabel1: 'Lote 1',
+  expiryDate2: '',
+  batchNumber2: '',
+  expiryLabel2: 'Lote 2',
+  expiryDate3: '',
+  batchNumber3: '',
+  expiryLabel3: 'Lote 3',
   manufactureDate: getTodayISO(),
   expiryDate: addDaysISO(365),
   lastRestockDate: getTodayISO(),
@@ -69,25 +98,83 @@ const EMPTY_FORM = (): Omit<Medication, 'id'> => ({
   taxExempt: false,
   location: 'Estante A-1',
   supplierId: '',
+  imageUrl: '',
 });
 
 export const InventoryView: React.FC<InventoryViewProps> = ({
   medications,
   suppliers,
+  customLabRules,
   canEdit,
   canPurchase,
   onSaveMedication,
+  onSaveLabRule,
+  onDeleteLabRule,
   onQuickAdjustStock,
   onRestockShortcut,
   onOpenAlertsReport,
   initialFilter = 'all',
 }) => {
+  const [activeTab, setActiveTab] = useState<'products' | 'labs'>('products');
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<InventoryFilter>(initialFilter);
+  const [labFilter, setLabFilter] = useState<string>('ALL');
   const [medicalMed, setMedicalMed] = useState<Medication | null>(null);
   const [editingMed, setEditingMed] = useState<Medication | null>(null);
   const [showFormModal, setShowFormModal] = useState(false);
   const [formData, setFormData] = useState<Omit<Medication, 'id'>>(EMPTY_FORM());
+  const [labManuallyEdited, setLabManuallyEdited] = useState(false);
+  const [autoLabReason, setAutoLabReason] = useState<string | null>(null);
+  const [photoError, setPhotoError] = useState<string | null>(null);
+  const [photoBusy, setPhotoBusy] = useState(false);
+  const [boxesToAdd, setBoxesToAdd] = useState<string>('1');
+  const [quickPhotoTargetId, setQuickPhotoTargetId] = useState<string | null>(null);
+  const [newRuleKeyword, setNewRuleKeyword] = useState('');
+  const [newRuleLab, setNewRuleLab] = useState('');
+  const [newRuleMatchType, setNewRuleMatchType] = useState<'nombre' | 'codigo'>('nombre');
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const quickRowFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const inventoryLabs = useMemo(() => {
+    const labs = Array.from(
+      new Set(
+        medications
+          .map((m) => (m.laboratory || '').trim())
+          .filter((l) => l.length > 0)
+      )
+    );
+    return labs.sort((a, b) => a.localeCompare(b, 'es'));
+  }, [medications]);
+
+  const labOptions = useMemo(
+    () => getAllLaboratoryOptions(medications),
+    [medications]
+  );
+
+  const labSummary = useMemo(() => {
+    const map = new Map<
+      string,
+      { name: string; total: number; lowOrOut: number; expiringOrExpired: number; value: number }
+    >();
+    for (const m of medications) {
+      const lab = (m.laboratory || 'Sin laboratorio').trim();
+      const entry = map.get(lab) || {
+        name: lab,
+        total: 0,
+        lowOrOut: 0,
+        expiringOrExpired: 0,
+        value: 0,
+      };
+      const s = getStockStatus(m);
+      const urgent = getMostUrgentExpiry(m);
+      entry.total += 1;
+      if (s.status === 'agotado' || s.status === 'bajo') entry.lowOrOut += 1;
+      if (urgent.status !== 'vigente') entry.expiringOrExpired += 1;
+      entry.value += m.stock * m.costPrice;
+      map.set(lab, entry);
+    }
+    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name, 'es'));
+  }, [medications]);
 
   const stats = useMemo(() => {
     let low = 0;
@@ -98,7 +185,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
     for (const m of medications) {
       const s = getStockStatus(m);
-      const e = getExpiryStatus(m.expiryDate);
+      const e = getMostUrgentExpiry(m);
       if (s.status === 'agotado') out++;
       else if (s.status === 'bajo') low++;
 
@@ -114,12 +201,13 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     const q = search.trim().toLowerCase();
     return medications.filter((m) => {
       const s = getStockStatus(m);
-      const e = getExpiryStatus(m.expiryDate);
+      const e = getMostUrgentExpiry(m);
 
       if (filter === 'low' && s.status !== 'bajo') return false;
       if (filter === 'out' && s.status !== 'agotado') return false;
       if (filter === 'expiring' && e.status === 'vigente') return false;
       if (filter === 'rx' && !m.requiresPrescription && !m.controlled) return false;
+      if (labFilter !== 'ALL' && (m.laboratory || '').trim() !== labFilter) return false;
 
       if (!q) return true;
       return (
@@ -128,15 +216,60 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         m.code.toLowerCase().includes(q) ||
         m.barcode.toLowerCase().includes(q) ||
         m.batchNumber.toLowerCase().includes(q) ||
+        (m.batchNumber2 || '').toLowerCase().includes(q) ||
+        (m.batchNumber3 || '').toLowerCase().includes(q) ||
         m.laboratory.toLowerCase().includes(q) ||
         m.category.toLowerCase().includes(q)
       );
     });
-  }, [medications, search, filter]);
+  }, [medications, search, filter, labFilter]);
+
+  const runAutoLabDetection = (
+    draft: Omit<Medication, 'id'>,
+    force = false
+  ): Omit<Medication, 'id'> => {
+    if (!force && labManuallyEdited) return draft;
+    const supplierName = suppliers.find((s) => s.id === draft.supplierId)?.name || '';
+    const detection = detectLaboratory({
+      name: draft.name,
+      genericName: draft.genericName,
+      barcode: draft.barcode,
+      supplierName,
+      existingMeds: medications,
+      excludeMedId: editingMed?.id,
+      customRules: customLabRules,
+    });
+    if (detection) {
+      setAutoLabReason(detection.reason);
+      const nextDraft = { ...draft, laboratory: detection.laboratory };
+      if (!nextDraft.supplierId) {
+        const matchedSup = findMatchingSupplierId(detection.laboratory, suppliers);
+        if (matchedSup) {
+          nextDraft.supplierId = matchedSup;
+        }
+      }
+      return nextDraft;
+    }
+    if (force) {
+      setAutoLabReason(null);
+    }
+    return draft;
+  };
+
+  const updateFormWithAutoLab = (patch: Partial<Omit<Medication, 'id'>>) => {
+    setFormData((prev) => {
+      const merged = { ...prev, ...patch };
+      return runAutoLabDetection(merged, false);
+    });
+  };
 
   const openCreateModal = () => {
     setEditingMed(null);
     setFormData(EMPTY_FORM());
+    setLabManuallyEdited(false);
+    setAutoLabReason(null);
+    setPhotoError(null);
+    setBoxesToAdd('1');
     setShowFormModal(true);
   };
 
@@ -162,23 +295,102 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       interactions: rest.interactions ?? '',
       storageCondition: rest.storageCondition ?? '',
       batchNumber: rest.batchNumber ?? '',
+      expiryLabel1: rest.expiryLabel1 ?? 'Lote 1',
+      expiryDate2: rest.expiryDate2 ?? '',
+      batchNumber2: rest.batchNumber2 ?? '',
+      expiryLabel2: rest.expiryLabel2 ?? 'Lote 2',
+      expiryDate3: rest.expiryDate3 ?? '',
+      batchNumber3: rest.batchNumber3 ?? '',
+      expiryLabel3: rest.expiryLabel3 ?? 'Lote 3',
       manufactureDate: rest.manufactureDate ?? getTodayISO(),
       expiryDate: rest.expiryDate ?? addDaysISO(365),
       lastRestockDate: rest.lastRestockDate ?? getTodayISO(),
       location: rest.location ?? '',
       supplierId: rest.supplierId ?? '',
+      imageUrl: rest.imageUrl ?? '',
     });
+    setLabManuallyEdited(Boolean(rest.laboratory?.trim()));
+    setAutoLabReason(null);
+    setPhotoError(null);
+    setBoxesToAdd('1');
     setShowFormModal(true);
+  };
+
+  const handlePhotoFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setPhotoError(null);
+    setPhotoBusy(true);
+    try {
+      const dataUrl = await compressImageToDataUrl(file, 360, 0.78);
+      setFormData((prev) => ({ ...prev, imageUrl: dataUrl }));
+    } catch (err) {
+      setPhotoError(
+        err instanceof Error ? err.message : 'No se pudo cargar la imagen.'
+      );
+    } finally {
+      setPhotoBusy(false);
+    }
+  };
+
+  const triggerQuickRowPhoto = (medId: string) => {
+    if (!canEdit) return;
+    setQuickPhotoTargetId(medId);
+    quickRowFileInputRef.current?.click();
+  };
+
+  const handleQuickRowPhotoChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    const targetId = quickPhotoTargetId;
+    setQuickPhotoTargetId(null);
+    if (!file || !targetId) return;
+    const targetMed = medications.find((m) => m.id === targetId);
+    if (!targetMed) return;
+    try {
+      const dataUrl = await compressImageToDataUrl(file, 360, 0.78);
+      onSaveMedication({ ...targetMed, imageUrl: dataUrl });
+    } catch {
+      // Silencioso si no es imagen válida
+    }
+  };
+
+  const handleAddLabRule = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newRuleKeyword.trim() || !newRuleLab.trim()) return;
+    onSaveLabRule({
+      id: generateId('lr'),
+      keyword: newRuleKeyword.trim(),
+      laboratory: newRuleLab.trim(),
+      matchType: newRuleMatchType,
+    });
+    setNewRuleKeyword('');
+    setNewRuleLab('');
+  };
+
+  const handleApplyBoxToUnitPrices = () => {
+    const perBox = Math.max(1, formData.unitsPerBox || 1);
+    const unitCost = Number((Math.max(0, formData.boxCostPrice || 0) / perBox).toFixed(2));
+    const unitSale = Number((Math.max(0, formData.boxSalePrice || 0) / perBox).toFixed(2));
+    setFormData((prev) => ({
+      ...prev,
+      costPrice: unitCost > 0 ? unitCost : prev.costPrice,
+      salePrice: unitSale > 0 ? unitSale : prev.salePrice,
+    }));
   };
 
   const handleSubmitForm = (e: React.FormEvent) => {
     e.preventDefault();
     if (!formData.name.trim()) return;
     const isUnitOnly = formData.presentationMode === 'unidad';
-    const normalizedUnitsPerBox = isUnitOnly ? 1 : Math.max(1, formData.unitsPerBox || 1);
+    const normalizedUnitsPerBox = isUnitOnly ? 1 : Math.max(2, formData.unitsPerBox || 2);
+    const finalMed = runAutoLabDetection(formData, false);
     onSaveMedication({
       id: editingMed ? editingMed.id : generateId('med'),
-      ...formData,
+      ...finalMed,
+      laboratory: (finalMed.laboratory || '').trim() || 'Genérico / Sin especificar',
+      imageUrl: (formData.imageUrl || '').trim(),
       unitsPerBox: normalizedUnitsPerBox,
       boxCostPrice: isUnitOnly ? formData.costPrice : formData.boxCostPrice,
       boxSalePrice: isUnitOnly ? formData.salePrice : formData.boxSalePrice,
@@ -188,6 +400,253 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
   return (
     <div className="space-y-4">
+      <input
+        ref={quickRowFileInputRef}
+        type="file"
+        accept="image/*"
+        onChange={handleQuickRowPhotoChange}
+        className="hidden"
+      />
+
+      {/* Selector de Apartado: Productos vs Laboratorios Automáticos */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1">
+          <button
+            type="button"
+            onClick={() => setActiveTab('products')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors ${
+              activeTab === 'products'
+                ? 'bg-teal-700 text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            <Package className="h-3.5 w-3.5" />
+            Productos e Inventario ({medications.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('labs')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors ${
+              activeTab === 'labs'
+                ? 'bg-teal-700 text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            <FlaskConical className="h-3.5 w-3.5" />
+            Laboratorios Automáticos ({labSummary.length})
+          </button>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => onOpenAlertsReport('ALL')}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/60 px-3.5 py-2 text-xs font-semibold text-amber-900 dark:text-amber-300 hover:bg-amber-100 whitespace-nowrap"
+        >
+          <Printer className="h-4 w-4" />
+          Cargar Stock Bajo / Imprimir Alertas
+        </button>
+      </div>
+
+      {activeTab === 'labs' ? (
+        <div className="space-y-4">
+          {/* Reglas Automáticas de Laboratorio */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-4">
+            <div className="flex items-start gap-2.5">
+              <Sparkles className="h-5 w-5 text-teal-700 dark:text-teal-400 shrink-0 mt-0.5" />
+              <div>
+                <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100">
+                  Reglas de Laboratorio Automático
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Al crear un producto en Inventario o en Caja Rápida, el sistema asigna el laboratorio automáticamente según estas reglas, el nombre, el principio activo o el código de barras.
+                </p>
+              </div>
+            </div>
+
+            {canEdit && (
+              <form
+                onSubmit={handleAddLabRule}
+                className="grid grid-cols-1 gap-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 p-3 sm:grid-cols-12"
+              >
+                <div className="sm:col-span-3">
+                  <select
+                    value={newRuleMatchType}
+                    onChange={(e) =>
+                      setNewRuleMatchType(e.target.value as 'nombre' | 'codigo')
+                    }
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs focus:border-teal-600 focus:outline-none"
+                  >
+                    <option value="nombre">Si nombre contiene</option>
+                    <option value="codigo">Si código empieza por</option>
+                  </select>
+                </div>
+                <div className="sm:col-span-4">
+                  <input
+                    type="text"
+                    required
+                    value={newRuleKeyword}
+                    onChange={(e) => setNewRuleKeyword(e.target.value)}
+                    placeholder={
+                      newRuleMatchType === 'codigo' ? 'Ej. 777123' : 'Ej. ensure / mentisan'
+                    }
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs focus:border-teal-600 focus:outline-none"
+                  />
+                </div>
+                <div className="sm:col-span-3">
+                  <input
+                    type="text"
+                    required
+                    list="laboratories-datalist-panel"
+                    value={newRuleLab}
+                    onChange={(e) => setNewRuleLab(e.target.value)}
+                    placeholder="Laboratorio a asignar"
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs focus:border-teal-600 focus:outline-none"
+                  />
+                  <datalist id="laboratories-datalist-panel">
+                    {labOptions.map((lab) => (
+                      <option key={lab} value={lab} />
+                    ))}
+                  </datalist>
+                </div>
+                <div className="sm:col-span-2">
+                  <button
+                    type="submit"
+                    className="inline-flex w-full items-center justify-center gap-1 rounded-lg bg-teal-700 px-3 py-2 text-xs font-semibold text-white hover:bg-teal-800 whitespace-nowrap"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Agregar
+                  </button>
+                </div>
+              </form>
+            )}
+
+            <div className="flex flex-wrap gap-2">
+              {customLabRules.length === 0 ? (
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  No hay reglas personalizadas registradas todavía.
+                </p>
+              ) : (
+                customLabRules.map((rule) => (
+                  <div
+                    key={rule.id}
+                    className="inline-flex items-center gap-2 rounded-lg border border-teal-200 dark:border-teal-900/70 bg-teal-50/70 dark:bg-teal-950/40 px-3 py-1.5 text-xs"
+                  >
+                    <span className="text-slate-600 dark:text-slate-300">
+                      {rule.matchType === 'codigo' ? 'Código' : 'Texto'}{' '}
+                      <strong className="font-mono text-slate-900 dark:text-slate-100">
+                        "{rule.keyword}"
+                      </strong>
+                    </span>
+                    <span className="text-teal-700 dark:text-teal-400 font-bold">→</span>
+                    <span className="font-semibold text-teal-900 dark:text-teal-200">
+                      {rule.laboratory}
+                    </span>
+                    {canEdit && (
+                      <button
+                        type="button"
+                        onClick={() => onDeleteLabRule(rule.id)}
+                        className="ml-1 text-slate-400 hover:text-red-600"
+                        title="Eliminar regla"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          {/* Resumen por Línea / Laboratorio */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+            <div className="border-b border-slate-200 dark:border-slate-800 px-4 py-3 sm:px-5">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                Líneas / Laboratorios en tu Inventario
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Consulta el estado de cada línea o imprime directamente su lista de stock bajo, faltantes y vencimientos.
+              </p>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs sm:text-sm">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                    <th className="px-4 py-3">Línea / Laboratorio</th>
+                    <th className="px-4 py-3 text-center">Productos</th>
+                    <th className="px-4 py-3 text-center">Stock Bajo / Agotado</th>
+                    <th className="px-4 py-3 text-center">Vencim. en Alerta</th>
+                    <th className="px-4 py-3 text-right">Valor Costo</th>
+                    <th className="px-4 py-3 text-right">Acciones</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {labSummary.map((lab) => (
+                    <tr
+                      key={lab.name}
+                      className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+                    >
+                      <td className="px-4 py-3 font-semibold text-slate-900 dark:text-slate-100">
+                        {lab.name}
+                      </td>
+                      <td className="px-4 py-3 text-center font-mono tabular-nums">
+                        {lab.total}
+                      </td>
+                      <td className="px-4 py-3 text-center font-mono tabular-nums">
+                        <span
+                          className={
+                            lab.lowOrOut > 0
+                              ? 'font-bold text-amber-700 dark:text-amber-400'
+                              : 'text-emerald-700 dark:text-emerald-400'
+                          }
+                        >
+                          {lab.lowOrOut}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-center font-mono tabular-nums">
+                        <span
+                          className={
+                            lab.expiringOrExpired > 0
+                              ? 'font-bold text-red-600 dark:text-red-400'
+                              : 'text-emerald-700 dark:text-emerald-400'
+                          }
+                        >
+                          {lab.expiringOrExpired}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                        {formatMoney(lab.value)}
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setLabFilter(lab.name);
+                              setActiveTab('products');
+                            }}
+                            className="rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                          >
+                            Ver productos
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onOpenAlertsReport(lab.name)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/60 px-2.5 py-1.5 text-xs font-semibold text-amber-900 dark:text-amber-300 hover:bg-amber-100 whitespace-nowrap"
+                          >
+                            <Printer className="h-3.5 w-3.5" />
+                            Imprimir Línea
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <>
       {/* KPIs de Inventario y Alertas */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
@@ -260,7 +719,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             {stats.expiring}
           </div>
           <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-            Revisar rotación
+            Hasta 3 fechas/prod.
           </div>
         </button>
 
@@ -276,7 +735,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             {stats.expired}
           </div>
           <div className="mt-0.5 text-xs text-red-600 dark:text-red-400">
-            Bloqueados en POS
+            Revisar lotes
           </div>
         </button>
       </div>
@@ -320,16 +779,30 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 </button>
               ))}
             </div>
+
+            <select
+              value={labFilter}
+              onChange={(e) => setLabFilter(e.target.value)}
+              aria-label="Filtrar por laboratorio o línea"
+              className="w-full sm:w-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 focus:border-teal-600 focus:outline-none"
+            >
+              <option value="ALL">Todas las líneas / labs</option>
+              {inventoryLabs.map((lab) => (
+                <option key={lab} value={lab}>
+                  Línea: {lab}
+                </option>
+              ))}
+            </select>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={onOpenAlertsReport}
+              onClick={() => onOpenAlertsReport(labFilter)}
               className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 px-3.5 py-2 text-xs font-semibold text-amber-900 dark:text-amber-300 whitespace-nowrap hover:bg-amber-100"
             >
               <PackagePlus className="h-4 w-4" />
-              Imprimir Faltantes / Alertas
+              {labFilter !== 'ALL' ? `Imprimir Línea ${labFilter}` : 'Imprimir Faltantes / Alertas'}
             </button>
             {canEdit && (
               <button
@@ -353,32 +826,54 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           ) : (
             filtered.map((med) => {
               const stockInfo = getStockStatus(med);
-              const expiryInfo = getExpiryStatus(med.expiryDate);
+              const allExpiries = getAllExpiryEntries(med);
+              const expiryInfo = getMostUrgentExpiry(med);
               const isBoxAndUnit =
                 med.presentationMode === 'caja_y_unidad' && med.unitsPerBox > 1;
 
               return (
                 <div key={med.id} className="p-4 space-y-2.5">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-                        <span className="font-mono font-semibold text-slate-700 dark:text-slate-200">
-                          {med.code}
-                        </span>
-                        <span>·</span>
-                        <span>
-                          {isBoxAndUnit
-                            ? `Caja x${med.unitsPerBox} y u.`
-                            : `Unidad (${med.unitLabel})`}
-                        </span>
-                        <span>·</span>
-                        <span>{med.location}</span>
-                      </div>
-                      <div className="mt-0.5 text-sm font-bold text-slate-900 dark:text-slate-100">
-                        {med.name}
-                      </div>
-                      <div className="text-xs text-slate-600 dark:text-slate-400">
-                        {med.genericName} · {med.laboratory}
+                  <div className="flex items-start justify-between gap-2.5">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <button
+                        type="button"
+                        disabled={!canEdit}
+                        onClick={() => triggerQuickRowPhoto(med.id)}
+                        className="group relative shrink-0 rounded-lg focus:outline-none disabled:cursor-default"
+                        title={canEdit ? 'Toca para subir o cambiar la foto de este producto' : med.name}
+                      >
+                        <ProductThumbnail
+                          src={med.imageUrl}
+                          alt={med.name}
+                          size="sm"
+                          isBox={isBoxAndUnit}
+                        />
+                        {canEdit && (
+                          <span className="absolute inset-0 flex items-center justify-center rounded-lg bg-slate-900/50 text-white opacity-0 transition-opacity group-hover:opacity-100">
+                            <Camera className="h-4 w-4" />
+                          </span>
+                        )}
+                      </button>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                          <span className="font-mono font-semibold text-slate-700 dark:text-slate-200">
+                            {med.code}
+                          </span>
+                          <span>·</span>
+                          <span className="font-semibold text-teal-700 dark:text-teal-400">
+                            {isBoxAndUnit
+                              ? `Caja x${med.unitsPerBox} ${med.unitLabel}(s)`
+                              : `Unidad (${med.unitLabel})`}
+                          </span>
+                          <span>·</span>
+                          <span>{med.location}</span>
+                        </div>
+                        <div className="mt-0.5 text-sm font-bold text-slate-900 dark:text-slate-100">
+                          {med.name}
+                        </div>
+                        <div className="text-xs text-slate-600 dark:text-slate-400">
+                          {med.genericName} · <span className="font-medium text-slate-800 dark:text-slate-200">{med.laboratory}</span>
+                        </div>
                       </div>
                     </div>
 
@@ -401,25 +896,24 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 dark:bg-slate-800/60 px-3 py-2 text-xs">
-                    <div>
-                      <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                        Lote {med.batchNumber}
-                      </div>
-                      <div
-                        className={`flex items-center gap-1 font-mono text-xs tabular-nums ${
-                          expiryInfo.status === 'vencido'
-                            ? 'font-bold text-red-600 dark:text-red-400'
-                            : expiryInfo.status === 'critico' ||
-                              expiryInfo.status === 'proximo'
-                            ? 'font-semibold text-amber-700 dark:text-amber-400'
-                            : 'text-emerald-700 dark:text-emerald-400'
-                        }`}
-                      >
-                        <Calendar className="h-3 w-3 shrink-0" />
-                        <span>
-                          {formatDate(med.expiryDate)} ({expiryInfo.label})
-                        </span>
-                      </div>
+                    <div className="space-y-0.5">
+                      {allExpiries.map((exp) => (
+                        <div
+                          key={exp.slot}
+                          className={`flex items-center gap-1 font-mono text-[11px] tabular-nums ${
+                            exp.status === 'vencido'
+                              ? 'font-bold text-red-600 dark:text-red-400'
+                              : exp.status === 'critico' || exp.status === 'proximo'
+                              ? 'font-semibold text-amber-700 dark:text-amber-400'
+                              : 'text-emerald-700 dark:text-emerald-400'
+                          }`}
+                        >
+                          <Calendar className="h-3 w-3 shrink-0" />
+                          <span>
+                            {exp.label}: {formatDate(exp.date)} ({exp.statusLabel})
+                          </span>
+                        </div>
+                      ))}
                     </div>
 
                     <div className="flex items-center gap-1.5">
@@ -458,6 +952,16 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                           title="Sumar 1 unidad"
                         >
                           <Plus className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      {canEdit && isBoxAndUnit && (
+                        <button
+                          type="button"
+                          onClick={() => onQuickAdjustStock(med.id, med.unitsPerBox)}
+                          className="rounded border border-teal-300 dark:border-teal-800 bg-teal-50 dark:bg-teal-950/60 px-1.5 py-1 text-[10px] font-bold text-teal-800 dark:text-teal-300 whitespace-nowrap"
+                          title={`Sumar 1 caja (${med.unitsPerBox} u.)`}
+                        >
+                          +1C
                         </button>
                       )}
                     </div>
@@ -530,7 +1034,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
               ) : (
                 filtered.map((med) => {
                   const stockInfo = getStockStatus(med);
-                  const expiryInfo = getExpiryStatus(med.expiryDate);
+                  const allExpiries = getAllExpiryEntries(med);
+                  const expiryInfo = getMostUrgentExpiry(med);
                   const isBoxAndUnit =
                     med.presentationMode === 'caja_y_unidad' && med.unitsPerBox > 1;
 
@@ -540,47 +1045,81 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors"
                     >
                       <td className="px-4 py-3 align-top">
-                        <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                          <span className="font-mono font-medium text-slate-700 dark:text-slate-200">
-                            {med.code}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span>
-                            {isBoxAndUnit
-                              ? `Caja x${med.unitsPerBox} y Unidad`
-                              : `Por Unidad (${med.unitLabel})`}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span>{med.location}</span>
-                        </div>
-                        <div className="mt-0.5 font-semibold text-slate-900 dark:text-slate-100">
-                          {med.name}
-                        </div>
-                        <div className="text-xs text-slate-600 dark:text-slate-400">
-                          {med.genericName} · {med.dosageForm} · {med.laboratory}
+                        <div className="flex items-start gap-3">
+                          <button
+                            type="button"
+                            disabled={!canEdit}
+                            onClick={() => triggerQuickRowPhoto(med.id)}
+                            className="group relative shrink-0 rounded-lg focus:outline-none disabled:cursor-default"
+                            title={
+                              canEdit
+                                ? 'Clic para subir o cambiar la foto de este producto'
+                                : med.name
+                            }
+                          >
+                            <ProductThumbnail
+                              src={med.imageUrl}
+                              alt={med.name}
+                              size="sm"
+                              isBox={isBoxAndUnit}
+                            />
+                            {canEdit && (
+                              <span className="absolute inset-0 flex items-center justify-center rounded-lg bg-slate-900/55 text-white opacity-0 transition-opacity group-hover:opacity-100">
+                                <Camera className="h-4 w-4" />
+                              </span>
+                            )}
+                          </button>
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                              <span className="font-mono font-medium text-slate-700 dark:text-slate-200">
+                                {med.code}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-semibold text-teal-700 dark:text-teal-400">
+                                {isBoxAndUnit
+                                  ? `Caja x${med.unitsPerBox} ${med.unitLabel}(s)`
+                                  : `Por Unidad (${med.unitLabel})`}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span>{med.location}</span>
+                            </div>
+                            <div className="mt-0.5 font-semibold text-slate-900 dark:text-slate-100">
+                              {med.name}
+                            </div>
+                            <div className="text-xs text-slate-600 dark:text-slate-400">
+                              {med.genericName} · {med.dosageForm} ·{' '}
+                              <span className="font-medium text-slate-800 dark:text-slate-200">
+                                Lab. {med.laboratory}
+                              </span>
+                            </div>
+                          </div>
                         </div>
                       </td>
 
                       <td className="px-4 py-3 align-top">
-                        <div className="font-mono text-xs font-medium text-slate-800 dark:text-slate-200">
-                          Lote: {med.batchNumber}
+                        <div className="space-y-1">
+                          {allExpiries.map((exp) => (
+                            <div
+                              key={exp.slot}
+                              className={`flex items-center gap-1 font-mono text-[11px] tabular-nums ${
+                                exp.status === 'vencido'
+                                  ? 'font-bold text-red-600 dark:text-red-400'
+                                  : exp.status === 'critico' || exp.status === 'proximo'
+                                  ? 'font-semibold text-amber-700 dark:text-amber-400'
+                                  : 'text-emerald-700 dark:text-emerald-400'
+                              }`}
+                            >
+                              <Calendar className="h-3 w-3 shrink-0" />
+                              <span>
+                                <strong>{exp.label}:</strong> {formatDate(exp.date)}
+                              </span>
+                              <span className="text-[10px] opacity-80">
+                                ({exp.statusLabel})
+                              </span>
+                            </div>
+                          ))}
                         </div>
-                        <div
-                          className={`mt-0.5 flex items-center gap-1 font-mono text-xs tabular-nums ${
-                            expiryInfo.status === 'vencido'
-                              ? 'font-bold text-red-600 dark:text-red-400'
-                              : expiryInfo.status === 'critico' ||
-                                expiryInfo.status === 'proximo'
-                              ? 'font-semibold text-amber-700 dark:text-amber-400'
-                              : 'text-emerald-700 dark:text-emerald-400'
-                          }`}
-                        >
-                          <Calendar className="h-3 w-3 shrink-0" />
-                          <span>
-                            {formatDate(med.expiryDate)} · {expiryInfo.label}
-                          </span>
-                        </div>
-                        <div className="mt-0.5 text-[11px] text-slate-400 dark:text-slate-500 font-mono tabular-nums">
+                        <div className="mt-1 text-[11px] text-slate-400 dark:text-slate-500 font-mono tabular-nums">
                           Ing: {formatDate(med.lastRestockDate)}
                         </div>
                       </td>
@@ -620,6 +1159,27 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                             </button>
                           )}
                         </div>
+                        {canEdit && isBoxAndUnit && (
+                          <div className="mt-1 flex items-center justify-center gap-1">
+                            <button
+                              type="button"
+                              disabled={med.stock < med.unitsPerBox}
+                              onClick={() => onQuickAdjustStock(med.id, -med.unitsPerBox)}
+                              className="rounded border border-slate-200 dark:border-slate-700 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35"
+                              title={`Restar 1 caja (${med.unitsPerBox} u.)`}
+                            >
+                              -1 caja
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onQuickAdjustStock(med.id, med.unitsPerBox)}
+                              className="rounded border border-teal-300 dark:border-teal-800 bg-teal-50 dark:bg-teal-950/60 px-1.5 py-0.5 text-[10px] font-semibold text-teal-800 dark:text-teal-300 hover:bg-teal-100"
+                              title={`Sumar 1 caja (${med.unitsPerBox} u.)`}
+                            >
+                              +1 caja ({med.unitsPerBox} u.)
+                            </button>
+                          </div>
+                        )}
                         <div
                           className={`mt-1 text-[11px] font-medium ${
                             stockInfo.status === 'agotado'
@@ -710,6 +1270,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           </table>
         </div>
       </div>
+        </>
+      )}
 
       {/* Modal de Ficha Médica */}
       <MedicalDetailModal medication={medicalMed} onClose={() => setMedicalMed(null)} />
@@ -746,10 +1308,90 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             </div>
 
             <div className="flex-1 overflow-y-auto p-6 space-y-6">
+              {/* Bloque 0: Foto del Producto */}
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-4">
+                <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
+                  <ProductThumbnail
+                    src={formData.imageUrl}
+                    alt={formData.name || 'Vista previa del producto'}
+                    size="lg"
+                    isBox={formData.presentationMode === 'caja_y_unidad'}
+                  />
+                  <div className="flex-1 min-w-0 space-y-2.5">
+                    <div>
+                      <h4 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                        <ImageIcon className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400" />
+                        Foto del Producto
+                      </h4>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Sube una foto desde tu PC o celular (se optimiza automáticamente) o pega un enlace de imagen.
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        accept="image/*"
+                        onChange={handlePhotoFileChange}
+                        className="hidden"
+                      />
+                      <button
+                        type="button"
+                        disabled={photoBusy}
+                        onClick={() => fileInputRef.current?.click()}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-teal-600 bg-teal-50 dark:bg-teal-950/50 px-3 py-1.5 text-xs font-semibold text-teal-800 dark:text-teal-300 hover:bg-teal-100 disabled:opacity-50"
+                      >
+                        <Upload className="h-3.5 w-3.5" />
+                        {photoBusy ? 'Optimizando...' : 'Subir foto / Cámara'}
+                      </button>
+
+                      {formData.imageUrl && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFormData((prev) => ({ ...prev, imageUrl: '' }));
+                            setPhotoError(null);
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          Quitar foto
+                        </button>
+                      )}
+                    </div>
+
+                    <input
+                      type="text"
+                      value={
+                        formData.imageUrl?.startsWith('data:')
+                          ? ''
+                          : formData.imageUrl || ''
+                      }
+                      onChange={(e) => {
+                        setPhotoError(null);
+                        setFormData((prev) => ({ ...prev, imageUrl: e.target.value }));
+                      }}
+                      placeholder={
+                        formData.imageUrl?.startsWith('data:')
+                          ? 'Imagen cargada desde tu dispositivo (puedes pegar una URL para reemplazarla)'
+                          : 'O pegar URL de imagen: https://...'
+                      }
+                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs text-slate-800 dark:text-slate-100 focus:border-teal-600 focus:outline-none"
+                    />
+                    {photoError && (
+                      <p className="text-xs font-medium text-red-600 dark:text-red-400">
+                        {photoError}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              </div>
+
               {/* Bloque 1: Tipo de ítem (Por Caja y Unidad vs Solo Unidad) */}
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 p-4 space-y-3">
                 <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300">
-                  Tipo de Presentación (Caja vs Unidad)
+                  Tipo de Presentación y Unidades por Caja
                 </h4>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <button
@@ -795,55 +1437,97 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 </div>
 
                 {formData.presentationMode === 'caja_y_unidad' && (
-                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 pt-1">
-                    <div>
-                      <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                        Unidades por caja *
-                      </label>
-                      <input
-                        type="number"
-                        min="2"
-                        value={formData.unitsPerBox}
-                        onChange={(e) =>
-                          setFormData({
-                            ...formData,
-                            unitsPerBox: Math.max(2, Number(e.target.value) || 2),
-                          })
-                        }
-                        className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm font-mono focus:border-teal-600 focus:outline-none"
-                      />
+                  <div className="space-y-3 pt-1">
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                      <div>
+                        <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                          Unidades por caja *
+                        </label>
+                        <input
+                          type="number"
+                          min="2"
+                          value={formData.unitsPerBox}
+                          onChange={(e) =>
+                            setFormData({
+                              ...formData,
+                              unitsPerBox: Math.max(2, Number(e.target.value) || 2),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm font-mono focus:border-teal-600 focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                          Nombre de unidad
+                        </label>
+                        <input
+                          type="text"
+                          value={formData.unitLabel}
+                          onChange={(e) =>
+                            setFormData({ ...formData, unitLabel: e.target.value })
+                          }
+                          placeholder="tableta / blíster"
+                          className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm focus:border-teal-600 focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                          Costo Caja (Bs)
+                        </label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={formData.boxCostPrice}
+                          onChange={(e) =>
+                            setFormData({
+                              ...formData,
+                              boxCostPrice: Number(e.target.value) || 0,
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm font-mono focus:border-teal-600 focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                          Precio Venta Caja (Bs) *
+                        </label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={formData.boxSalePrice}
+                          onChange={(e) =>
+                            setFormData({
+                              ...formData,
+                              boxSalePrice: Number(e.target.value) || 0,
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm font-mono focus:border-teal-600 focus:outline-none"
+                        />
+                      </div>
                     </div>
-                    <div>
-                      <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                        Nombre de unidad
-                      </label>
-                      <input
-                        type="text"
-                        value={formData.unitLabel}
-                        onChange={(e) =>
-                          setFormData({ ...formData, unitLabel: e.target.value })
-                        }
-                        placeholder="tableta / blíster"
-                        className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm focus:border-teal-600 focus:outline-none"
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                        Precio Venta Caja (Bs) *
-                      </label>
-                      <input
-                        type="number"
-                        min="0"
-                        step="0.01"
-                        value={formData.boxSalePrice}
-                        onChange={(e) =>
-                          setFormData({
-                            ...formData,
-                            boxSalePrice: Number(e.target.value) || 0,
-                          })
-                        }
-                        className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm font-mono focus:border-teal-600 focus:outline-none"
-                      />
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-teal-200 dark:border-teal-900/60 bg-white dark:bg-slate-900 px-3 py-2 text-xs">
+                      <div className="text-slate-600 dark:text-slate-300 tabular-nums">
+                        Por {formData.unitLabel || 'unidad'} (dividiendo entre{' '}
+                        <strong className="font-mono">{Math.max(2, formData.unitsPerBox || 2)}</strong>):{' '}
+                        <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                          Costo {formatMoney((formData.boxCostPrice || 0) / Math.max(2, formData.unitsPerBox || 2))}
+                        </span>{' '}
+                        ·{' '}
+                        <span className="font-mono font-semibold text-teal-700 dark:text-teal-400">
+                          Venta {formatMoney((formData.boxSalePrice || 0) / Math.max(2, formData.unitsPerBox || 2))}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleApplyBoxToUnitPrices}
+                        className="inline-flex items-center gap-1 rounded-md border border-teal-300 dark:border-teal-800 bg-teal-50 dark:bg-teal-950/60 px-2.5 py-1 text-[11px] font-semibold text-teal-800 dark:text-teal-300 hover:bg-teal-100 whitespace-nowrap"
+                      >
+                        <Calculator className="h-3 w-3" />
+                        Aplicar a costo/venta unitario
+                      </button>
                     </div>
                   </div>
                 )}
@@ -863,7 +1547,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       type="text"
                       required
                       value={formData.name}
-                      onChange={(e) => setFormData({ ...formData, name: e.target.value })}
+                      onChange={(e) => updateFormWithAutoLab({ name: e.target.value })}
+                      placeholder="Ej. Paracetamol INTI 500mg, Broncoxan..."
                       className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm focus:border-teal-600 focus:outline-none"
                     />
                   </div>
@@ -888,7 +1573,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       required
                       value={formData.genericName}
                       onChange={(e) =>
-                        setFormData({ ...formData, genericName: e.target.value })
+                        updateFormWithAutoLab({ genericName: e.target.value })
                       }
                       className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm focus:border-teal-600 focus:outline-none"
                     />
@@ -926,25 +1611,62 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                     </label>
                     <input
                       type="text"
+                      list="categories-datalist"
                       value={formData.category}
                       onChange={(e) =>
                         setFormData({ ...formData, category: e.target.value })
                       }
+                      placeholder="Ej. Alimentarios / Nutrición..."
                       className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm focus:border-teal-600 focus:outline-none"
                     />
+                    <datalist id="categories-datalist">
+                      {COMMON_CATEGORIES.map((cat) => (
+                        <option key={cat} value={cat} />
+                      ))}
+                    </datalist>
                   </div>
                   <div>
-                    <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                      Laboratorio
-                    </label>
+                    <div className="mb-1 flex items-center justify-between gap-1">
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Laboratorio (Automático)
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLabManuallyEdited(false);
+                          setFormData((prev) => runAutoLabDetection(prev, true));
+                        }}
+                        className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-teal-700 dark:text-teal-400 hover:text-teal-800"
+                        title="Detectar laboratorio automáticamente"
+                      >
+                        <Sparkles className="h-3 w-3" />
+                        Detectar
+                      </button>
+                    </div>
                     <input
                       type="text"
+                      list="laboratories-datalist"
                       value={formData.laboratory}
-                      onChange={(e) =>
-                        setFormData({ ...formData, laboratory: e.target.value })
-                      }
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setLabManuallyEdited(val.trim().length > 0);
+                        setAutoLabReason(null);
+                        setFormData({ ...formData, laboratory: val });
+                      }}
+                      placeholder="Se detecta al escribir el nombre..."
                       className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm focus:border-teal-600 focus:outline-none"
                     />
+                    <datalist id="laboratories-datalist">
+                      {labOptions.map((lab) => (
+                        <option key={lab} value={lab} />
+                      ))}
+                    </datalist>
+                    {autoLabReason && !labManuallyEdited && (
+                      <div className="mt-1 flex items-center gap-1 text-[11px] text-teal-700 dark:text-teal-400">
+                        <Sparkles className="h-3 w-3 shrink-0" />
+                        <span className="truncate">Auto: {autoLabReason}</span>
+                      </div>
+                    )}
                   </div>
                   <div>
                     <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -954,7 +1676,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       type="text"
                       value={formData.barcode}
                       onChange={(e) =>
-                        setFormData({ ...formData, barcode: e.target.value })
+                        updateFormWithAutoLab({ barcode: e.target.value })
                       }
                       className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm font-mono focus:border-teal-600 focus:outline-none"
                     />
@@ -973,6 +1695,46 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       }
                       className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm font-mono focus:border-teal-600 focus:outline-none"
                     />
+                    {formData.presentationMode === 'caja_y_unidad' &&
+                      formData.unitsPerBox > 1 && (
+                        <div className="mt-1 space-y-1">
+                          <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400 tabular-nums">
+                            ={' '}
+                            {formatBoxEquivalent(
+                              formData.stock,
+                              formData.unitsPerBox,
+                              formData.boxLabel,
+                              formData.unitLabel
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1">
+                            <input
+                              type="number"
+                              min="1"
+                              value={boxesToAdd}
+                              onChange={(e) => setBoxesToAdd(e.target.value)}
+                              className="w-14 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1.5 py-0.5 text-[11px] font-mono focus:outline-none"
+                              aria-label="Cantidad de cajas a sumar"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const qty = Math.max(1, Number(boxesToAdd) || 1);
+                                setFormData((prev) => ({
+                                  ...prev,
+                                  stock:
+                                    (prev.stock || 0) +
+                                    qty * Math.max(2, prev.unitsPerBox || 2),
+                                }));
+                              }}
+                              className="inline-flex items-center gap-1 rounded border border-teal-300 dark:border-teal-800 bg-teal-50 dark:bg-teal-950/60 px-2 py-0.5 text-[10px] font-semibold text-teal-800 dark:text-teal-300 hover:bg-teal-100 whitespace-nowrap"
+                            >
+                              <Package className="h-3 w-3" />
+                              + Sumar cajas
+                            </button>
+                          </div>
+                        </div>
+                      )}
                   </div>
                   <div>
                     <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -987,6 +1749,18 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       }
                       className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm font-mono focus:border-teal-600 focus:outline-none"
                     />
+                    {formData.presentationMode === 'caja_y_unidad' &&
+                      formData.unitsPerBox > 1 && (
+                        <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                          ={' '}
+                          {formatBoxEquivalent(
+                            formData.minStock,
+                            formData.unitsPerBox,
+                            formData.boxLabel,
+                            formData.unitLabel
+                          )}
+                        </div>
+                      )}
                   </div>
                   <div>
                     <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -1046,7 +1820,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                     <select
                       value={formData.supplierId || ''}
                       onChange={(e) =>
-                        setFormData({ ...formData, supplierId: e.target.value })
+                        updateFormWithAutoLab({ supplierId: e.target.value })
                       }
                       className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm focus:border-teal-600 focus:outline-none"
                     >
@@ -1061,42 +1835,62 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 </div>
               </div>
 
-              {/* Bloque 3: Fechas y Lotes */}
-              <div className="border-t border-slate-200 dark:border-slate-800 pt-5">
-                <h4 className="mb-3 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  2. Fechas Importantes y Control de Lote
-                </h4>
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                      Número de Lote
+              {/* Bloque 3: Hasta 3 Fechas de Vencimiento y Lotes */}
+              <div className="border-t border-slate-200 dark:border-slate-800 pt-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    2. Fechas de Vencimiento (Hasta 3 lotes / fechas por producto)
+                  </h4>
+                  <div className="flex items-center gap-3 text-xs">
+                    <label className="inline-flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
+                      Fab:
+                      <input
+                        type="date"
+                        value={formData.manufactureDate}
+                        onChange={(e) =>
+                          setFormData({ ...formData, manufactureDate: e.target.value })
+                        }
+                        className="rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-xs font-mono"
+                      />
                     </label>
+                    <label className="inline-flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
+                      Últ. ingreso:
+                      <input
+                        type="date"
+                        value={formData.lastRestockDate}
+                        onChange={(e) =>
+                          setFormData({ ...formData, lastRestockDate: e.target.value })
+                        }
+                        className="rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-xs font-mono"
+                      />
+                    </label>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                  {/* Fecha 1 */}
+                  <div className="rounded-lg border border-teal-200 dark:border-teal-900/60 bg-teal-50/40 dark:bg-teal-950/25 p-3 space-y-2">
+                    <div className="text-xs font-bold text-teal-800 dark:text-teal-300">
+                      Vencimiento 1 (Principal *)
+                    </div>
+                    <input
+                      type="text"
+                      value={formData.expiryLabel1 ?? 'Lote 1'}
+                      onChange={(e) =>
+                        setFormData({ ...formData, expiryLabel1: e.target.value })
+                      }
+                      placeholder="Etiqueta (ej. Exhibición)"
+                      className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs focus:border-teal-600 focus:outline-none"
+                    />
                     <input
                       type="text"
                       value={formData.batchNumber}
                       onChange={(e) =>
                         setFormData({ ...formData, batchNumber: e.target.value })
                       }
-                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm font-mono focus:border-teal-600 focus:outline-none"
+                      placeholder="N° de Lote 1"
+                      className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-mono focus:border-teal-600 focus:outline-none"
                     />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                      Fecha fabricación
-                    </label>
-                    <input
-                      type="date"
-                      value={formData.manufactureDate}
-                      onChange={(e) =>
-                        setFormData({ ...formData, manufactureDate: e.target.value })
-                      }
-                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm font-mono focus:border-teal-600 focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                      Fecha vencimiento *
-                    </label>
                     <input
                       type="date"
                       required
@@ -1104,20 +1898,99 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       onChange={(e) =>
                         setFormData({ ...formData, expiryDate: e.target.value })
                       }
-                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm font-mono focus:border-teal-600 focus:outline-none"
+                      className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-mono focus:border-teal-600 focus:outline-none"
                     />
                   </div>
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                      Última reposición
-                    </label>
+
+                  {/* Fecha 2 */}
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/60 dark:bg-slate-800/40 p-3 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                        Vencimiento 2 (Opcional)
+                      </span>
+                      {formData.expiryDate2 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setFormData({ ...formData, expiryDate2: '', batchNumber2: '' })
+                          }
+                          className="text-[11px] text-red-600 hover:underline"
+                        >
+                          Limpiar
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      type="text"
+                      value={formData.expiryLabel2 ?? 'Lote 2'}
+                      onChange={(e) =>
+                        setFormData({ ...formData, expiryLabel2: e.target.value })
+                      }
+                      placeholder="Etiqueta (ej. Reserva)"
+                      className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs focus:border-teal-600 focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      value={formData.batchNumber2 ?? ''}
+                      onChange={(e) =>
+                        setFormData({ ...formData, batchNumber2: e.target.value })
+                      }
+                      placeholder="N° de Lote 2"
+                      className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-mono focus:border-teal-600 focus:outline-none"
+                    />
                     <input
                       type="date"
-                      value={formData.lastRestockDate}
+                      value={formData.expiryDate2 ?? ''}
                       onChange={(e) =>
-                        setFormData({ ...formData, lastRestockDate: e.target.value })
+                        setFormData({ ...formData, expiryDate2: e.target.value })
                       }
-                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm font-mono focus:border-teal-600 focus:outline-none"
+                      className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-mono focus:border-teal-600 focus:outline-none"
+                    />
+                  </div>
+
+                  {/* Fecha 3 */}
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/60 dark:bg-slate-800/40 p-3 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                        Vencimiento 3 (Opcional)
+                      </span>
+                      {formData.expiryDate3 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setFormData({ ...formData, expiryDate3: '', batchNumber3: '' })
+                          }
+                          className="text-[11px] text-red-600 hover:underline"
+                        >
+                          Limpiar
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      type="text"
+                      value={formData.expiryLabel3 ?? 'Lote 3'}
+                      onChange={(e) =>
+                        setFormData({ ...formData, expiryLabel3: e.target.value })
+                      }
+                      placeholder="Etiqueta (ej. Almacén)"
+                      className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs focus:border-teal-600 focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      value={formData.batchNumber3 ?? ''}
+                      onChange={(e) =>
+                        setFormData({ ...formData, batchNumber3: e.target.value })
+                      }
+                      placeholder="N° de Lote 3"
+                      className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-mono focus:border-teal-600 focus:outline-none"
+                    />
+                    <input
+                      type="date"
+                      value={formData.expiryDate3 ?? ''}
+                      onChange={(e) =>
+                        setFormData({ ...formData, expiryDate3: e.target.value })
+                      }
+                      className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-mono focus:border-teal-600 focus:outline-none"
                     />
                   </div>
                 </div>

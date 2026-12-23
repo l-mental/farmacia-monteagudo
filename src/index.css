@@ -117,4 +117,22 @@
     color: #000000 !important;
     background: transparent !important;
   }
+
+  #alerts-report-printable .print\:hidden {
+    display: none !important;
+  }
+
+  #alerts-report-printable .alert-line-group {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  #alerts-report-printable table {
+    border-collapse: collapse !important;
+  }
+
+  #alerts-report-printable th,
+  #alerts-report-printable td {
+    border-color: #cbd5e1 !important;
+  }
 }

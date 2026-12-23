@@ -23,6 +23,7 @@ import {
   AlertConfig,
   CartItem,
   Customer,
+  CustomLabRule,
   HeldSale,
   Medication,
   NavSection,
@@ -53,7 +54,7 @@ import {
   computePeriodSales,
   formatMoney,
   generateId,
-  getExpiryStatus,
+  getMostUrgentExpiry,
   getStockStatus,
   getTodayISO,
 } from './utils/formatters';
@@ -137,7 +138,22 @@ export default function App() {
       interactions: m.interactions ?? '',
       storageCondition: m.storageCondition ?? '',
       supplierId: m.supplierId ?? '',
+      imageUrl: m.imageUrl ?? '',
+      expiryLabel1: m.expiryLabel1 ?? 'Lote 1',
+      expiryDate2: m.expiryDate2 ?? '',
+      batchNumber2: m.batchNumber2 ?? '',
+      expiryLabel2: m.expiryLabel2 ?? 'Lote 2',
+      expiryDate3: m.expiryDate3 ?? '',
+      batchNumber3: m.batchNumber3 ?? '',
+      expiryLabel3: m.expiryLabel3 ?? 'Lote 3',
     }))
+  );
+  const [customLabRules, setCustomLabRules] = useState<CustomLabRule[]>(() =>
+    loadState<CustomLabRule[]>('customLabRules', [
+      { id: 'lr_inti', keyword: 'inti', laboratory: 'INTI', matchType: 'nombre' },
+      { id: 'lr_bago', keyword: 'bago', laboratory: 'Bagó', matchType: 'nombre' },
+      { id: 'lr_cofar', keyword: 'cofar', laboratory: 'Cofar', matchType: 'nombre' },
+    ])
   );
   const [sales, setSales] = useState<Sale[]>(() => loadState('sales', initialSales));
   const [heldSales, setHeldSales] = useState<HeldSale[]>(() =>
@@ -185,6 +201,7 @@ export default function App() {
 
   // Centro de Alertas y Reporte Imprimible
   const [showAlertsCenter, setShowAlertsCenter] = useState(false);
+  const [alertsInitialLine, setAlertsInitialLine] = useState<string>('ALL');
   const [inventoryInitialFilter, setInventoryInitialFilter] =
     useState<InventoryFilter>('all');
 
@@ -222,6 +239,7 @@ export default function App() {
   useEffect(() => saveState('currentUserId', currentUserId), [currentUserId]);
   useEffect(() => saveState('settings', settings), [settings]);
   useEffect(() => saveState('alertConfig', alertConfig), [alertConfig]);
+  useEffect(() => saveState('customLabRules', customLabRules), [customLabRules]);
 
   // Usuario autenticado actual (null => muestra LoginView)
   const currentUser = useMemo(() => {
@@ -388,12 +406,17 @@ export default function App() {
     [visibleSales]
   );
 
-  // Listado de alertas de inventario
+  // Listado de alertas de inventario (evalúa stock y cualquiera de las 3 fechas de vencimiento)
   const alertItems = useMemo(() => {
     return medications
       .map((med) => {
         const stockInfo = getStockStatus(med);
-        const expiryInfo = getExpiryStatus(med.expiryDate);
+        const urgentExpiry = getMostUrgentExpiry(med);
+        const expiryInfo = {
+          status: urgentExpiry.status,
+          days: urgentExpiry.days,
+          label: urgentExpiry.statusLabel,
+        };
         const hasStockIssue = stockInfo.status === 'agotado' || stockInfo.status === 'bajo';
         const hasExpiryIssue =
           expiryInfo.status === 'vencido' ||
@@ -692,6 +715,38 @@ export default function App() {
           : m
       )
     );
+  };
+
+  const handleApplyRestockBatch = (
+    entries: Array<{ medicationId: string; addBaseUnits: number }>
+  ) => {
+    if (entries.length === 0) return;
+    const map = new Map(entries.map((e) => [e.medicationId, e.addBaseUnits]));
+    setMedications((prev) =>
+      prev.map((m) => {
+        const add = map.get(m.id) || 0;
+        if (add <= 0) return m;
+        return {
+          ...m,
+          stock: m.stock + add,
+          lastRestockDate: getTodayISO(),
+        };
+      })
+    );
+    showToast(`Stock cargado para ${entries.length} producto(s) en inventario.`);
+  };
+
+  const handleSaveLabRule = (rule: CustomLabRule) => {
+    setCustomLabRules((prev) => {
+      const exists = prev.some((r) => r.id === rule.id);
+      return exists ? prev.map((r) => (r.id === rule.id ? rule : r)) : [rule, ...prev];
+    });
+    showToast(`Regla automática "${rule.keyword}" → ${rule.laboratory} guardada.`);
+  };
+
+  const handleDeleteLabRule = (ruleId: string) => {
+    setCustomLabRules((prev) => prev.filter((r) => r.id !== ruleId));
+    showToast('Regla automática eliminada.');
   };
 
   // --- Compras ---
@@ -1142,7 +1197,10 @@ export default function App() {
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => setShowAlertsCenter(true)}
+              onClick={() => {
+                setAlertsInitialLine('ALL');
+                setShowAlertsCenter(true);
+              }}
               className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 sm:px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
                 alertItems.length > 0
                   ? 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/60 text-amber-900 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-950'
@@ -1194,8 +1252,11 @@ export default function App() {
             <POSView
               medications={medications}
               customers={customers}
+              suppliers={suppliers}
+              customLabRules={customLabRules}
               heldSales={heldSales}
               activeStaff={currentUser}
+              canEditInventory={permissions.inventoryEdit}
               settings={settings}
               cart={cart}
               setCart={setCart}
@@ -1208,6 +1269,7 @@ export default function App() {
               onDeleteHeldSale={handleDeleteHeldSale}
               onCompleteSale={handleCompleteSale}
               onQuickAddCustomer={handleQuickAddCustomer}
+              onQuickSaveMedication={handleSaveMedication}
             />
           )}
 
@@ -1228,16 +1290,22 @@ export default function App() {
             <InventoryView
               medications={medications}
               suppliers={suppliers}
+              customLabRules={customLabRules}
               canEdit={permissions.inventoryEdit}
               canPurchase={permissions.purchases}
               initialFilter={inventoryInitialFilter}
               onSaveMedication={handleSaveMedication}
+              onSaveLabRule={handleSaveLabRule}
+              onDeleteLabRule={handleDeleteLabRule}
               onQuickAdjustStock={handleQuickAdjustStock}
               onRestockShortcut={(medId) => {
                 setPreselectMedId(medId);
                 navigateToSection('purchases');
               }}
-              onOpenAlertsReport={() => setShowAlertsCenter(true)}
+              onOpenAlertsReport={(line) => {
+                setAlertsInitialLine(line || 'ALL');
+                setShowAlertsCenter(true);
+              }}
             />
           )}
 
@@ -1310,8 +1378,11 @@ export default function App() {
         settings={settings}
         alertConfig={alertConfig}
         canPurchase={permissions.purchases}
+        canEditInventory={permissions.inventoryEdit}
+        initialSelectedLine={alertsInitialLine}
         onUpdateAlertConfig={setAlertConfig}
         onTestDesktopNotification={() => fireDesktopNotification(true)}
+        onApplyRestockBatch={handleApplyRestockBatch}
         onCreatePurchaseFromAlerts={(medIds) => {
           setPreselectMedIds(medIds);
           navigateToSection('purchases');
